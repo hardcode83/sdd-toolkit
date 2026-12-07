@@ -725,9 +725,22 @@ def recomputed_scope_matches(change: Path, root: Path, receipt: dict, binding: d
     if (not isinstance(base_branch, str) or not base_branch or base_branch != binding.get("base_branch")
             or base_branch == binding.get("branch")):
         return False
-    anchor = state.get("implementation_sha") if state.get("state") == "PR_OPEN" else None
-    scope = expected_scope(root, change.name, binding["scope_id"], receipt["sha"], base_branch, anchor)
-    return bool(scope and scope["files"] and binding.get("scope") == scope and receipt.get("scope") == scope)
+    # Both candidates come from git and the lifecycle state, never from the binding:
+    # the plain merge-base with the base branch, or (after PR_OPEN) the recorded anchor.
+    anchors = [None]
+    if state.get("state") == "PR_OPEN" and state.get("implementation_sha"):
+        anchors.append(state["implementation_sha"])
+    for anchor in anchors:
+        scope = expected_scope(root, change.name, binding["scope_id"], receipt["sha"], base_branch, anchor)
+        if scope and scope["files"] and binding.get("scope") == scope and receipt.get("scope") == scope:
+            return True
+    return False
+
+
+# The binding `recover_review` verified against the launcher's digest. While it
+# runs, the lifecycle calls it makes (`record_review`, `mark_recertified`) reach
+# `ensure_panel_receipt` through the launcher channel, not the delegate-writable one.
+_LAUNCHER_BINDING: dict | None = None
 
 
 def ensure_panel_receipt(
@@ -777,6 +790,8 @@ def ensure_panel_receipt(
         if binding is None:
             if attempt:
                 binding = attempt_binding(root, attempt, digest=os.environ.get(ATTEMPT_DIGEST_ENV))
+            elif _LAUNCHER_BINDING is not None and _LAUNCHER_BINDING.get("feature") == change.name:
+                binding = _LAUNCHER_BINDING
             else:
                 import panel_collect
 
@@ -884,6 +899,21 @@ def recover_review(
     runner: Runner = subprocess.run,
 ) -> str:
     """Complete a delegated PASS through the canonical review lifecycle."""
+    global _LAUNCHER_BINDING
+    try:
+        return _recover_review(root, feature, receipt_id=receipt_id, head=head, branch=branch,
+                               attempt=attempt, phase=phase, scope_id=scope_id, reviewed_sha=reviewed_sha,
+                               binding_digest=binding_digest, base_branch=base_branch, runner=runner)
+    finally:
+        _LAUNCHER_BINDING = None
+
+
+def _recover_review(
+    root: Path, feature: str, *, receipt_id: str, head: str, branch: str, attempt: str,
+    phase: str, scope_id: str, reviewed_sha: str, binding_digest: str, base_branch: str | None = None,
+    runner: Runner = subprocess.run,
+) -> str:
+    """Complete a delegated PASS through the canonical review lifecycle."""
     with review_lock(root, feature, runner):
         change = active_change(root, feature)
         state = read_state(change) or {}
@@ -891,6 +921,8 @@ def recover_review(
         binding = launcher_binding(root, attempt, binding_digest)
         if binding is None or binding_digest is None:
             raise LifecycleError("The launcher's binding for the delegated review does not verify.")
+        global _LAUNCHER_BINDING
+        _LAUNCHER_BINDING = binding
         receipt = ensure_panel_receipt(change, root, runner, binding=binding)
         if (receipt.get("id"), receipt.get("attempt"), receipt.get("scope_id"),
                 receipt.get("phase"), receipt.get("sha")) != (receipt_id, attempt, scope_id, phase, reviewed_sha):
