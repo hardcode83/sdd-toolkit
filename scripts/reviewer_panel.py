@@ -72,6 +72,7 @@ MODULE = Path(__file__).resolve().parents[1] / "skills" / "reviewer-panel" / "re
 import importlib.util
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import panel_collect  # noqa: E402
+import worktree_fingerprint  # noqa: E402
 import sdd_lifecycle  # noqa: E402
 spec = importlib.util.spec_from_file_location("sdd_reviewer_plan_cli", MODULE)
 assert spec and spec.loader
@@ -358,7 +359,8 @@ def verified_attempt_panel(
 def write_receipt(root: Path, feature: str, phase: str, scope: dict, panel, head: str | None,
                   section: int | None = None, *, worktree: Path | None = None,
                   invocations: dict | None = None,
-                  binding: dict | None = None) -> tuple[Path | None, str | None, bool]:
+                  binding: dict | None = None, identities: dict | None = None,
+                  provenance: dict | None = None) -> tuple[Path | None, str | None, bool]:
     """Persist the gate's verdict next to the change, one reviewer per row.
 
     A fresh fork cannot remember which reviewers already passed; the receipt
@@ -397,6 +399,11 @@ def write_receipt(root: Path, feature: str, phase: str, scope: dict, panel, head
                               "lens": result.lens, "verdict": "PASS",
                               "findings": [],
                               "evidence": list(result.evidence), "status": "complete"}
+            # Exact-carry evidence (D2): what the reviewer judged and the native
+            # record that proves it; the original provenance survives re-carries.
+            if identities and provenance and result.reviewer_id in identities and result.reviewer_id in provenance:
+                row["identity"] = identities[result.reviewer_id]
+                row["provenance"] = provenance[result.reviewer_id]
         reviewers.append(row)
     receipt = {"schema": 1, "phase": phase, "feature": feature, "scope_id": scope.get("scope_id"),
                "section": section, "sha": head,
@@ -439,6 +446,108 @@ def write_receipt(root: Path, feature: str, phase: str, scope: dict, panel, head
     return path, receipt_id, annotated
 
 
+def _file_digest(path: Path) -> str:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return "missing"
+
+
+def input_identity(git_cwd: Path, phase: str, section: int | None, scope: dict, plan) -> dict[str, str] | None:
+    """One digest per required slot over everything its reviewer judged.
+
+    Repo/worktree, HEAD, a digest of the whole worktree (tracked + untracked
+    content, so uncommitted edits count), phase, section, the scope (files, range,
+    referents), the slot's effective definition (plan row, definition file, agent
+    instructions) and the toolkit version. Any failure to establish one of them
+    returns None: an ambiguous identity never carries (decision D2).
+    """
+    try:
+        snap = worktree_fingerprint.snapshot(Path(git_cwd).resolve())
+    except worktree_fingerprint.GuardError:
+        return None
+    tree = hashlib.sha256(json.dumps(snap["entries"], sort_keys=True).encode()).hexdigest()
+    plugin = Path(__file__).resolve().parents[1]
+    try:
+        version = json.loads((plugin / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8")).get("version")
+    except (OSError, ValueError):
+        return None
+    common = {"worktree": str(Path(git_cwd).resolve()), "head": snap["head"], "tree": tree,
+              "phase": phase, "section": section, "scope": scope, "toolkit": version}
+    identities = {}
+    for item in plan:
+        if not item.required:
+            continue
+        row = item.to_dict()
+        definition = {
+            "row": row,
+            "definition": _file_digest(Path(row["definition"]["path"])) if row.get("definition") else None,
+            "agent": _file_digest(plugin / "agents" / f"{item.reviewer_id}.md"),
+        }
+        identities[item.reviewer_id] = hashlib.sha256(
+            json.dumps({**common, "slot": definition}, sort_keys=True).encode()).hexdigest()
+    return identities
+
+
+def previous_receipt(root: Path, feature: str, phase: str, section: int | None) -> dict | None:
+    path = receipt_path(root, feature, section if phase == "run" else None)
+    if path is None or not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def exact_carry(root: Path, git_cwd: Path, feature: str, phase: str, section: int | None,
+                scope: dict, plan, identities: dict[str, str] | None) -> dict[str, dict]:
+    """PASS slots a previous receipt of this very phase/section lets this run reuse.
+
+    The same predicate serves `--plan --carry` and `--collect --carry`. A slot
+    carries only when its recorded identity equals the current one AND its PASS
+    is authenticated again against Claude Code's own record of the Agent call
+    (agent type, scope id, one JSON payload equal to the stored one). Receipts
+    without per-slot identity, rows without a session or invocation, and any
+    mismatch carry nothing.
+    """
+    receipt = previous_receipt(root, feature, phase, section)
+    if (not identities or receipt is None or receipt.get("feature") != feature or receipt.get("phase") != phase
+            or receipt.get("section") != section or receipt.get("scope_id") != scope.get("scope_id")
+            or not isinstance(receipt.get("reviewers"), list)):
+        return {}
+    carried: dict[str, dict] = {}
+    for item in plan:
+        if not item.required or item.reviewer_id not in identities:
+            continue
+        row = next((r for r in receipt["reviewers"] if isinstance(r, dict) and r.get("reviewer_id") == item.reviewer_id), None)
+        provenance = row.get("provenance") if row else None
+        if (not row or row.get("verdict") != "PASS" or row.get("status") != "complete"
+                or row.get("identity") != identities[item.reviewer_id] or not isinstance(row.get("payload"), dict)
+                or not isinstance(provenance, dict) or provenance.get("source") != "claude"
+                or not isinstance(provenance.get("invocation_id"), str)
+                or not isinstance(provenance.get("session"), str) or not provenance["session"]):
+            continue
+        try:
+            again = panel_collect.collect(
+                {item.reviewer_id: provenance["invocation_id"]}, {item.reviewer_id: item.scope_id},
+                root=panel_collect.projects_dir(), session_id=provenance["session"], wait=0,
+            )[item.reviewer_id]
+            normalized = reviewer_plan.normalize_reviewer_result(again.payload, item) \
+                if again.state == panel_collect.COMPLETE else None
+        except (OSError, TypeError, ValueError):
+            continue
+        if normalized is None or normalized.verdict != "PASS" or again.payload != row["payload"]:
+            continue
+        carried[item.reviewer_id] = {
+            "invocation_id": f"carried:{provenance['invocation_id']}", "planned_reviewer_id": item.reviewer_id,
+            "reviewer_id": item.reviewer_id, "payload": row["payload"],
+            "carried_from": receipt.get("id"), "identity": identities[item.reviewer_id],
+            "provenance": provenance,
+        }
+    return carried
+
+
 def carried_envelopes(receipt: dict, plan, present: set[str], feature: str, phase: str,
                       head: str | None, git_cwd: Path) -> list[dict]:
     """PASS results a previous receipt lets this run reuse, or a ValueError.
@@ -467,7 +576,7 @@ def carried_envelopes(receipt: dict, plan, present: set[str], feature: str, phas
         if not item.required or item.reviewer_id in present:
             continue
         row = next((r for r in receipt.get("reviewers", []) if r.get("reviewer_id") == item.reviewer_id), None)
-        if row and row.get("verdict") == "PASS" and isinstance(row.get("payload"), dict):
+        if row and "identity" not in row and row.get("verdict") == "PASS" and isinstance(row.get("payload"), dict):
             carried.append({"invocation_id": f"carried:{base}", "planned_reviewer_id": item.reviewer_id,
                             "reviewer_id": item.reviewer_id,
                             "payload": row["payload"], "carried_from": base})
@@ -483,9 +592,10 @@ def collect_command(args, required) -> str:
     section = f" --section {args.section}" if args.section is not None else ""
     worktree = f" --worktree {args.worktree}" if args.worktree else ""
     invocations = json.dumps({item.reviewer_id: "<agentId>" for item in required}, separators=(",", ":"))
+    carry = " --carry" if args.carry else ""
     return (f"python3 {Path(__file__).resolve()} --root {args.root} --phase {args.phase} "
             f"--feature {args.feature}{section}{worktree} --scope '<same scope>' "
-            f"--collect --invocations '{invocations}' --wait 540")
+            f"--collect{carry} --invocations '{invocations}' --wait 540")
 
 
 def collected_envelope(collected) -> dict:
@@ -553,9 +663,14 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("the panel scope differs from the launcher's expected scope")
             scope = expected
         plan = reviewer_plan.build_reviewer_plan(git_cwd, args.phase, scope, solo=args.solo)
+        plan_carried: dict[str, dict] = {}
+        if args.plan and args.carry and not binding and not args.solo and not args.codex_handoff:
+            plan_carried = exact_carry(args.root, git_cwd, args.feature, args.phase, args.section, scope, plan,
+                                       input_identity(git_cwd, args.phase, args.section, scope, plan))
         if args.plan:
-            required = [item for item in plan if item.required]
+            required = [item for item in plan if item.required and item.reviewer_id not in plan_carried]
             print(json.dumps({
+                "carried": [{"reviewer_id": rid, "from_receipt": c["carried_from"]} for rid, c in sorted(plan_carried.items())],
                 "phase": args.phase, "feature": args.feature, "scope_id": scope.get("scope_id"),
                 "reviewers": [item.to_dict() for item in plan],
                 **({"scope": scope, "prompt_scope": scope_prompt(scope)} if binding else {}),
@@ -579,6 +694,9 @@ def main(argv: list[str] | None = None) -> int:
             }, indent=2, sort_keys=True))
             return 0
         collection = None
+        identities = None
+        exact: dict[str, dict] = {}
+        session_id = None
         if args.collect:
             if args.results is not None or args.codex_handoff or args.solo:
                 raise ValueError("--collect excludes --results, --codex-handoff and --solo")
@@ -602,6 +720,12 @@ def main(argv: list[str] | None = None) -> int:
             session_id = str(UUID(hex=attempt)) if binding else os.environ.get("CLAUDE_CODE_SESSION_ID") or None
             if session_id is not None and not SESSION_ID_RE.match(session_id):
                 raise ValueError("CLAUDE_CODE_SESSION_ID is not a session id")
+            if not binding:
+                identities = input_identity(git_cwd, args.phase, args.section, scope, plan)
+                if args.carry and not args.solo and not args.codex_handoff:
+                    exact = {rid: c for rid, c in exact_carry(args.root, git_cwd, args.feature, args.phase,
+                                                              args.section, scope, plan, identities).items()
+                             if rid not in invocations}
             scopes = {item.reviewer_id: item.scope_id for item in plan}
             collection = panel_collect.collect(
                 invocations, scopes,
@@ -609,6 +733,8 @@ def main(argv: list[str] | None = None) -> int:
                 session_id=session_id, wait=args.wait, native_scope=scope_prompt(scope) if binding else None,
             )
             raw_results = [collected_envelope(c) for c in collection.values()]
+            if not binding and input_identity(git_cwd, args.phase, args.section, scope, plan) != identities:
+                raise ValueError("the reviewed worktree changed during panel collection")
         else:
             raw_results = json.loads(args.results)
             if not isinstance(raw_results, list):
@@ -617,18 +743,20 @@ def main(argv: list[str] | None = None) -> int:
         if attempt and (not before_collection or head != before_collection):
             raise ValueError("HEAD changed during panel collection")
         if args.carry and not args.solo and not args.codex_handoff:
-            previous = receipt_path(args.root, args.feature)
-            if previous is None or not previous.is_file():
-                raise ValueError("carry refused: no previous receipt for this change")
             # The trusted key decides presence too: an envelope without the
             # self-declared top-level reviewer_id (the minimal --plan shape) must
             # not be mistaken for an absent reviewer and doubled by a carry.
             present = {e.get("planned_reviewer_id") or e.get("reviewer_id")
                        for e in raw_results if isinstance(e, dict)}
-            raw_results = raw_results + carried_envelopes(
-                json.loads(previous.read_text(encoding="utf-8")), plan, present,
-                args.feature, args.phase, head, git_cwd,
-            )
+            raw_results = raw_results + [c for rid, c in exact.items() if rid not in present]
+            present |= set(exact)
+            previous = previous_receipt(args.root, args.feature, args.phase, args.section)
+            if previous is None:
+                raise ValueError("carry refused: no previous receipt for this change")
+            if args.phase != "run" and not exact:
+                raw_results = raw_results + carried_envelopes(
+                    previous, plan, present, args.feature, args.phase, head, git_cwd,
+                )
         if args.collect:
             # A planned reviewer neither collected nor carried is a missing
             # result, attributed to it — not a malformed command.
@@ -688,6 +816,11 @@ def main(argv: list[str] | None = None) -> int:
         receipt, receipt_id, annotated = write_receipt(
             args.root, args.feature, args.phase, scope, panel, head, section=args.section, worktree=git_cwd,
             invocations=invocations if binding and collection is not None else None, binding=binding,
+            identities=identities if collection is not None and not binding and args.transcripts is None else None,
+            provenance=({**{rid: {"source": "claude", "invocation_id": inv, "session": session_id}
+                            for rid, inv in invocations.items()},
+                         **{rid: c["provenance"] for rid, c in exact.items()}}
+                        if collection is not None and not binding else None),
         )
         output = panel.to_dict(root=git_cwd, feature=args.feature)
         if args.phase == "run" and panel.passed and receipt is not None and not annotated:
@@ -698,6 +831,7 @@ def main(argv: list[str] | None = None) -> int:
         output["receipt_id"] = receipt_id
         output["annotated"] = annotated
         output["sha"] = head
+        output["carried"] = sorted(exact)
         if collection is not None:
             output["collection"] = [c.to_dict() for c in collection.values()]
         print(json.dumps(output, sort_keys=True))
