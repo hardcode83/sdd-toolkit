@@ -116,7 +116,7 @@ refer to the numbering in the change's `tasks.md`):
    heredoc, no file under `/tmp`, so a narrow permission rule matches it:
 
    ```bash
-   python3 ${CLAUDE_PLUGIN_ROOT}/scripts/reviewer_panel.py --root . --phase run --feature <feature> --section <N> --scope '{"feature":"<feature>","scope_id":"run:<feature>:<N>","files":[<the section's files>]}' --plan   # add --carry when a previous partial panel of this section exists: launch only the slots in `launch`, collect with --carry
+   python3 ${CLAUDE_PLUGIN_ROOT}/scripts/reviewer_panel.py --root . --phase run --feature <feature> --section <N> --scope '{"feature":"<feature>","scope_id":"run:<feature>:<N>","files":[<the section's files>]}' --plan   # add --carry when a previous partial panel of this section exists: launch only the slots in `launch`, each with its `prompt` verbatim (and its `model`), collect with --carry --plan-id <plan_id> (the command printed by --plan already has it)
    # → launch one Agent per entry of `launch`, all in ONE message; each result prints `agentId: <id>`
    python3 ${CLAUDE_PLUGIN_ROOT}/scripts/reviewer_panel.py --root . --phase run --feature <feature> --section <N> --scope '<same scope>' --collect --invocations '{"sdd-architect":"<its agentId>","sdd-security":"<its agentId>","sdd-qa":"<its agentId>", …}' --wait 540
    ```

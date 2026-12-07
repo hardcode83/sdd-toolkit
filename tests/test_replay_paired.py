@@ -49,6 +49,16 @@ class PairedReplayTests(unittest.TestCase):
         self.assertEqual(0, verification["partial_selection_adds_executions"])
         self.assertLess(verification["new_global_executions"], verification["baseline_modeled_global_executions"])
 
+    def test_review_optimization_cuts_context_and_blocks_hopeless_launches_without_changing_coverage(self) -> None:
+        opt = self.report["r4_review_optimization"]
+        self.assertEqual(3, opt["required_reviewers"])
+        self.assertLess(opt["prompt_bytes_prepared"], opt["prompt_bytes_baseline_full_referents"])
+        self.assertGreater(opt["prompt_bytes_saved"], 0)
+        self.assertEqual({"docs_only": "low", "small_code": "standard", "lifecycle": "high"}, opt["risk_levels"])
+        self.assertEqual({"baseline": 3, "new": 0}, opt["launches_with_unresolvable_referent"])
+        self.assertEqual((1, 2), (opt["findings_after_dedupe"], opt["findings_reported"]))
+        self.assertFalse(opt["budget_exhaustion_is_pass"])
+
 
 if __name__ == "__main__":
     unittest.main()

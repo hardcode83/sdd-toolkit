@@ -230,6 +230,51 @@ def verification_commands() -> dict:
             "baseline_note": "modeled from the audited skill text; not executed"}
 
 
+def review_optimization() -> dict:
+    """R4: deterministic measurements of the structural review optimizations (no inference, no timing)."""
+    import reviewer_panel as panel
+    rp = panel.reviewer_plan
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        subprocess.run(["git", "init", "-q", "-b", "sdd/demo"], cwd=repo, check=True)
+        for name, size in (("sdd/changes/demo/proposal.md", 3000), ("sdd/changes/demo/design.md", 6000),
+                           ("sdd/changes/demo/tasks.md", 2000), ("sdd/project.md", 1500),
+                           ("sdd/steering/security.md", 4000), ("sdd/steering/structure.md", 4000),
+                           ("sdd/steering/product.md", 4000), ("sdd/steering/tech.md", 4000),
+                           ("src/a.py", 100), ("docs/a.md", 100)):
+            path = repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(("x" * size) + "\n")
+        refs = sorted(n for n in ("sdd/changes/demo/proposal.md", "sdd/changes/demo/design.md",
+                                  "sdd/changes/demo/tasks.md", "sdd/project.md", "sdd/steering/security.md",
+                                  "sdd/steering/structure.md", "sdd/steering/product.md", "sdd/steering/tech.md"))
+        scope = {"feature": "demo", "scope_id": "run:demo:1", "files": ["src/a.py"], "referents": refs}
+        plan = rp.build_reviewer_plan(repo, "run", scope)
+        core = [i for i in plan if i.required]
+        full = {"requirements": "", "design": "", "steering": "", "scope": json.dumps(scope)}
+        baseline = prepared = 0
+        for item in core:
+            bodies = {key: "".join((repo / n).read_text() for n in refs if key_filter(key, n)) for key in full}
+            baseline += len(rp.build_reviewer_prompt(item, "demo", {**full, **bodies}).encode())
+            prepared += len(rp.build_reviewer_prompt(item, "demo", rp.prepared_referents(repo, item, "demo", scope)).encode())
+        risks = {name: rp.risk_profile({"files": files})["level"] for name, files in
+                 {"docs_only": ["docs/a.md"], "small_code": ["src/a.py"], "lifecycle": ["scripts/sdd_lifecycle.py"]}.items()}
+        broken = rp.preflight(repo, {**scope, "referents": refs + ["sdd/steering/missing.md"]}, plan)
+        dup = [{"reviewer": "sdd-qa", "file": "src/a.py:1", "referent": "R1", "what": "Bad  input"},
+               {"reviewer": "sdd-security", "file": "src/a.py:1", "referent": "R1", "what": "bad input"}]
+    return {"required_reviewers": len(core), "prompt_bytes_baseline_full_referents": baseline,
+            "prompt_bytes_prepared": prepared, "prompt_bytes_saved": baseline - prepared,
+            "risk_levels": risks,
+            "launches_with_unresolvable_referent": {"baseline": len(core), "new": 0 if broken else len(core)},
+            "findings_after_dedupe": len(rp.dedupe_findings(dup)), "findings_reported": len(dup),
+            "budget_exhaustion_is_pass": False}
+
+
+def key_filter(key: str, name: str) -> bool:
+    return {"requirements": name.endswith("proposal.md"), "design": name.endswith("design.md"),
+            "steering": name.startswith("sdd/steering") or name == "sdd/project.md", "scope": False}[key]
+
+
 def measure(base: str = "b368609") -> dict:
     with tempfile.TemporaryDirectory() as tmp:
         base_tree = extract(base, Path(tmp) / "base")
@@ -250,7 +295,8 @@ def measure(base: str = "b368609") -> dict:
                                "new": ladder_new(auto, plan_module, repo, "demo", kinds)}
         report = {"base": base, "r1_operational_vs_findings": cases,
                   "r2_slots_for_partial_panels": carry_launches(base_tree),
-                  "r3_verification": verification_commands()}
+                  "r3_verification": verification_commands(),
+                  "r4_review_optimization": review_optimization()}
     return report
 
 

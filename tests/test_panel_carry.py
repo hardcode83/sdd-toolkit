@@ -44,6 +44,8 @@ class CarryFixture(GateFixture):
         self.lenses = {item.reviewer_id: item.lens
                        for item in self.rp.build_reviewer_plan(self.root, "run", self.scope()) if item.required}
         self.assertEqual(set(SLOTS), set(self.lenses))
+        self.plan_ids: dict[int, str] = {}
+        self.canon: dict[str, str] = {}
 
     def env(self, session: str | None = SESSION) -> dict:
         env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_SESSION_ID", "CLAUDE_CONFIG_DIR")}
@@ -56,7 +58,10 @@ class CarryFixture(GateFixture):
         return {**self.scope(section), "scope_id": f"run:{FEATURE}:{section}"}
 
     def prompt(self, rid: str) -> str:
-        return f"Review section 1 of {FEATURE}. Exact scope ID: {self.scope_id}. Lens {self.lenses[rid]}."
+        """The canonical prompt the latest --plan handed out for this slot (D2)."""
+        if rid not in self.canon:
+            self.plan_carry(carry=False)
+        return self.canon[rid]
 
     def launch(self, slots=SLOTS, *, verdicts=None, silent=()) -> dict[str, str]:
         ids = {}
@@ -78,16 +83,22 @@ class CarryFixture(GateFixture):
                         "--scope", json.dumps(self.scope_for(section)), mode, *extra]
         if ids is not None:
             args += ["--invocations", json.dumps(ids)]
+        if mode == "--collect" and section in self.plan_ids and "--plan-id" not in extra:
+            args += ["--plan-id", self.plan_ids[section]]
         done = subprocess.run(args, capture_output=True, text=True, env=self.env(session), cwd=self.root)
         return done, json.loads(done.stdout)
 
-    def plan_carry(self, **kwargs) -> dict:
-        done, out = self.run_panel("--plan", None, "--carry", **kwargs)
+    def plan_carry(self, *, carry: bool = True, **kwargs) -> dict:
+        done, out = self.run_panel("--plan", None, *(("--carry",) if carry else ()), **kwargs)
         self.assertEqual(0, done.returncode, done.stdout)
+        self.plan_ids[kwargs.get("section", 1)] = out["plan_id"]
+        for item in out["launch"]:
+            self.canon[item["agent"]] = item["prompt"]
         return out
 
     def partial(self, silent=("sdd-review-extra",)) -> Path:
         """Three PASS and one unavailable slot; returns the section receipt path."""
+        self.plan_carry(carry=False)
         done, out = self.run_panel("--collect", self.launch(silent=silent))
         self.assertEqual("FAIL", out["gate"], done.stdout)
         return Path(out["receipt"])
@@ -112,6 +123,7 @@ class ExactCarryTests(CarryFixture):
         self.assertEqual(["sdd-review-extra"], list(plan["collect"]["invocations"]))
 
         pending = self.launch(("sdd-review-extra",))
+        self.assertIn(f"--plan-id {plan['plan_id']}", plan["collect"]["command"])
         done, out = self.run_panel("--collect", pending, "--carry")
         self.assertEqual(0, done.returncode, done.stdout)
         self.assertEqual("PASS", out["gate"])
@@ -129,6 +141,7 @@ class ExactCarryTests(CarryFixture):
         original = {r["reviewer_id"]: r["provenance"] for r in json.loads(receipt.read_text())["reviewers"]
                     if r["verdict"] == "PASS"}
         self.assertEqual(2, len(original))
+        self.plan_carry()
         ids = self.launch(("sdd-qa", "sdd-review-extra"), silent=("sdd-review-extra",))
         done, out = self.run_panel("--collect", ids, "--carry")
         self.assertEqual("FAIL", out["gate"])
@@ -148,6 +161,7 @@ class ExactCarryTests(CarryFixture):
 
     def test_a_pending_fail_keeps_the_panel_failing(self) -> None:
         self.partial()
+        self.plan_carry()
         ids = self.launch(("sdd-review-extra",), verdicts={"sdd-review-extra": "FAIL"})
         done, out = self.run_panel("--collect", ids, "--carry")
         self.assertEqual(1, done.returncode)
@@ -256,6 +270,7 @@ class InvalidationTests(CarryFixture):
 
     def test_duplicate_invocation_ids_are_refused(self) -> None:
         self.partial()
+        self.plan_carry()
         ids = self.launch(("sdd-review-extra",))
         done, out = self.run_panel("--collect", {**ids, "sdd-qa": ids["sdd-review-extra"]}, "--carry")
         self.assertEqual("FAIL", out["gate"])
@@ -263,6 +278,7 @@ class InvalidationTests(CarryFixture):
 
     def test_the_worktree_changing_during_collection_fails_closed(self) -> None:
         self.partial()
+        self.plan_carry()
         ids = self.launch(("sdd-review-extra",))
         import reviewer_panel
 
@@ -280,7 +296,8 @@ class InvalidationTests(CarryFixture):
             with unittest.mock.patch.dict(os.environ, self.env()):
                 code = reviewer_panel.main(["--root", str(self.root), "--phase", "run", "--feature", FEATURE,
                                             "--section", "1", "--scope", json.dumps(self.scope_for()),
-                                            "--collect", "--carry", "--invocations", json.dumps(ids)])
+                                            "--collect", "--carry", "--plan-id", self.plan_ids[1],
+                                            "--invocations", json.dumps(ids)])
         finally:
             reviewer_panel.input_identity = original
         self.assertEqual(1, code)

@@ -17,7 +17,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 
 # Phases whose gate certifies a whole change: their verdict is persisted as a
 # receipt the lifecycle reads (ADR 0007). `run` certifies one section and keeps
@@ -360,7 +360,7 @@ def write_receipt(root: Path, feature: str, phase: str, scope: dict, panel, head
                   section: int | None = None, *, worktree: Path | None = None,
                   invocations: dict | None = None,
                   binding: dict | None = None, identities: dict | None = None,
-                  provenance: dict | None = None) -> tuple[Path | None, str | None, bool]:
+                  provenance: dict | None = None, usage: dict | None = None) -> tuple[Path | None, str | None, bool]:
     """Persist the gate's verdict next to the change, one reviewer per row.
 
     A fresh fork cannot remember which reviewers already passed; the receipt
@@ -394,6 +394,8 @@ def write_receipt(root: Path, feature: str, phase: str, scope: dict, panel, head
         }
         if result.reason:
             row["reason"] = result.reason
+        if usage and usage.get(result.reviewer_id):
+            row["metrics"] = dict(usage[result.reviewer_id])
         if result.verdict == "PASS" and result.status == "complete":
             row["payload"] = {"reviewer_id": result.reviewer_id, "scope_id": result.scope_id,
                               "lens": result.lens, "verdict": "PASS",
@@ -453,6 +455,78 @@ def _file_digest(path: Path) -> str:
         return "missing"
 
 
+def canonical_prompts(root: Path, plan, scope: dict) -> dict[str, str] | None:
+    """The exact prompt each required slot must be launched with: a pure function of plan, scope and tree.
+
+    The plan hands these out, the identity digests them and `--collect` compares the
+    authenticated Agent call with them, so a PASS is attributable to the inputs the
+    plan recorded. None when a slot cannot be prompted (an ambiguous plan never carries).
+    """
+    feature = scope.get("feature")
+    if not isinstance(feature, str):
+        return None
+    prompts = {}
+    try:
+        for item in plan:
+            if item.required:
+                prompts[item.reviewer_id] = reviewer_plan.build_reviewer_prompt(
+                    item, feature, reviewer_plan.prepared_referents(root, item, feature, scope))
+    except (OSError, ValueError):
+        return None
+    return prompts
+
+
+PLAN_ID_RE = re.compile(r"[a-f0-9]{32}")
+
+
+def plan_record_path(root: Path, plan_id: str) -> Path | None:
+    if not isinstance(plan_id, str) or not PLAN_ID_RE.fullmatch(plan_id):
+        return None
+    common = git_out(["rev-parse", "--git-common-dir"], root)
+    return (root / common).resolve() / "sdd" / "plans" / f"{plan_id}.json" if common else None
+
+
+def write_plan_record(root: Path, record: dict) -> Path | None:
+    """Persist the pre-launch record (D2) atomically; it names this plan's identities and prompts."""
+    path = plan_record_path(root, record["plan_id"])
+    if path is None:
+        return None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    for old in path.parent.glob("*.json"):  # one live plan per feature/phase/section
+        try:
+            previous = json.loads(old.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(previous, dict) and all(previous.get(k) == record[k] for k in ("feature", "phase", "section")):
+            old.unlink(missing_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as pending:
+        temporary = Path(pending.name)
+        try:
+            pending.write(json.dumps(record, indent=2, sort_keys=True) + "\n")
+            pending.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return path
+
+
+def load_plan_record(root: Path, plan_id: str, feature: str, phase: str, section: int | None, scope: dict) -> dict:
+    """The record `--plan` wrote for this very feature/phase/section/scope, or a ValueError."""
+    path = plan_record_path(root, plan_id)
+    if path is None or not path.is_file():
+        raise ValueError("--plan-id names no pre-launch plan record: run --plan first and launch with its prompts")
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise ValueError("the pre-launch plan record is unreadable") from None
+    if (not isinstance(record, dict) or record.get("schema") != 1 or record.get("plan_id") != plan_id
+            or (record.get("feature"), record.get("phase"), record.get("section"), record.get("scope_id"))
+            != (feature, phase, section, scope.get("scope_id"))
+            or not isinstance(record.get("identities"), dict) or not isinstance(record.get("prompts"), dict)):
+        raise ValueError("the pre-launch plan record belongs to another feature, phase, section or scope")
+    return record
+
+
 def input_identity(git_cwd: Path, phase: str, section: int | None, scope: dict, plan) -> dict[str, str] | None:
     """One digest per required slot over everything its reviewer judged.
 
@@ -474,6 +548,10 @@ def input_identity(git_cwd: Path, phase: str, section: int | None, scope: dict, 
         return None
     common = {"worktree": str(Path(git_cwd).resolve()), "head": snap["head"], "tree": tree,
               "phase": phase, "section": section, "scope": scope, "toolkit": version}
+    prompts = canonical_prompts(Path(git_cwd).resolve(), plan, scope)
+    if prompts is None:
+        return None
+    risk = reviewer_plan.risk_profile(scope)
     identities = {}
     for item in plan:
         if not item.required:
@@ -481,6 +559,8 @@ def input_identity(git_cwd: Path, phase: str, section: int | None, scope: dict, 
         row = item.to_dict()
         definition = {
             "row": row,
+            "prompt": hashlib.sha256(prompts[item.reviewer_id].encode("utf-8")).hexdigest(),
+            "route": reviewer_plan.route_reviewer(item, risk),
             "definition": _file_digest(Path(row["definition"]["path"])) if row.get("definition") else None,
             "agent": _file_digest(plugin / "agents" / f"{item.reviewer_id}.md"),
         }
@@ -501,7 +581,8 @@ def previous_receipt(root: Path, feature: str, phase: str, section: int | None) 
 
 
 def exact_carry(root: Path, git_cwd: Path, feature: str, phase: str, section: int | None,
-                scope: dict, plan, identities: dict[str, str] | None) -> dict[str, dict]:
+                scope: dict, plan, identities: dict[str, str] | None,
+                prompts: dict[str, str] | None = None) -> dict[str, dict]:
     """PASS slots a previous receipt of this very phase/section lets this run reuse.
 
     The same predicate serves `--plan --carry` and `--collect --carry`. A slot
@@ -512,7 +593,7 @@ def exact_carry(root: Path, git_cwd: Path, feature: str, phase: str, section: in
     mismatch carry nothing.
     """
     receipt = previous_receipt(root, feature, phase, section)
-    if (not identities or receipt is None or receipt.get("feature") != feature or receipt.get("phase") != phase
+    if (not identities or not prompts or receipt is None or receipt.get("feature") != feature or receipt.get("phase") != phase
             or receipt.get("section") != section or receipt.get("scope_id") != scope.get("scope_id")
             or not isinstance(receipt.get("reviewers"), list)):
         return {}
@@ -522,7 +603,7 @@ def exact_carry(root: Path, git_cwd: Path, feature: str, phase: str, section: in
             continue
         row = next((r for r in receipt["reviewers"] if isinstance(r, dict) and r.get("reviewer_id") == item.reviewer_id), None)
         provenance = row.get("provenance") if row else None
-        if (not row or row.get("verdict") != "PASS" or row.get("status") != "complete"
+        if (item.reviewer_id not in prompts or not row or row.get("verdict") != "PASS" or row.get("status") != "complete"
                 or row.get("identity") != identities[item.reviewer_id] or not isinstance(row.get("payload"), dict)
                 or not isinstance(provenance, dict) or provenance.get("source") != "claude"
                 or not isinstance(provenance.get("invocation_id"), str)
@@ -532,6 +613,7 @@ def exact_carry(root: Path, git_cwd: Path, feature: str, phase: str, section: in
             again = panel_collect.collect(
                 {item.reviewer_id: provenance["invocation_id"]}, {item.reviewer_id: item.scope_id},
                 root=panel_collect.projects_dir(), session_id=provenance["session"], wait=0,
+                prompts={item.reviewer_id: prompts[item.reviewer_id]},
             )[item.reviewer_id]
             normalized = reviewer_plan.normalize_reviewer_result(again.payload, item) \
                 if again.state == panel_collect.COMPLETE else None
@@ -587,15 +669,35 @@ PLACEHOLDER_VERDICT = "<copy the reviewer's verdict; legacy --results only>"
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9-]{1,128}$")
 
 
-def collect_command(args, required) -> str:
+def collect_command(args, required, plan_id: str | None = None) -> str:
     """The gate command --plan hands back: one static invocation, ids only."""
     section = f" --section {args.section}" if args.section is not None else ""
     worktree = f" --worktree {args.worktree}" if args.worktree else ""
     invocations = json.dumps({item.reviewer_id: "<agentId>" for item in required}, separators=(",", ":"))
     carry = " --carry" if args.carry else ""
+    tail = f" --plan-id {plan_id}" if plan_id else ""
     return (f"python3 {Path(__file__).resolve()} --root {args.root} --phase {args.phase} "
             f"--feature {args.feature}{section}{worktree} --scope '<same scope>' "
-            f"--collect{carry} --invocations '{invocations}' --wait 540")
+            f"--collect{carry} --invocations '{invocations}' --wait 540{tail}")
+
+
+def review_metrics(output: dict, collection, carried: dict) -> dict:
+    """Consumption, duplicates and productivity per reviewer; measured from the transcripts, not estimated."""
+    raw = [f for f in output.get("findings", []) if isinstance(f, dict)]
+    unique = reviewer_plan.dedupe_findings(raw)
+    owned: dict[str, int] = {}
+    for finding in unique:
+        owned[finding.get("reviewer")] = owned.get(finding.get("reviewer"), 0) + 1
+    reviewers = {}
+    for rid, collected in (collection or {}).items():
+        usage = collected.usage or {}
+        tokens = usage.get("tokens", 0)
+        reviewers[rid] = {**usage, "findings": sum(1 for f in raw if f.get("reviewer") == rid),
+                          "unique_findings": owned.get(rid, 0),
+                          "unique_findings_per_100k_tokens": round(owned.get(rid, 0) * 100_000 / tokens, 2) if tokens else None}
+    return {"reviewers": reviewers, "carried_slots": sorted(carried),
+            "duplicate_findings": len(raw) - len(unique),
+            "totals": {key: sum(r.get(key, 0) for r in reviewers.values()) for key in ("turns", "tokens", "seconds")}}
 
 
 def collected_envelope(collected) -> dict:
@@ -630,6 +732,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--baseline", help="optional harness pre-collection snapshot")
     parser.add_argument("--final-snapshot", help="optional harness post-collection snapshot")
     parser.add_argument("--solo", action="store_true")
+    parser.add_argument("--plan-id", help="(with --collect) the plan_id --plan printed: ties the collection to the "
+                                          "pre-launch record of identities and canonical prompts; --carry requires it")
     parser.add_argument(
         "--carry",
         action="store_true",
@@ -664,22 +768,50 @@ def main(argv: list[str] | None = None) -> int:
             scope = expected
         plan = reviewer_plan.build_reviewer_plan(git_cwd, args.phase, scope, solo=args.solo)
         plan_carried: dict[str, dict] = {}
-        if args.plan and args.carry and not binding and not args.solo and not args.codex_handoff:
+        interactive = not binding and not args.solo and not args.codex_handoff
+        if args.plan and args.carry and interactive:
+            plan_identities = input_identity(git_cwd, args.phase, args.section, scope, plan)
             plan_carried = exact_carry(args.root, git_cwd, args.feature, args.phase, args.section, scope, plan,
-                                       input_identity(git_cwd, args.phase, args.section, scope, plan))
+                                       plan_identities, canonical_prompts(git_cwd.resolve(), plan, scope))
         if args.plan:
             required = [item for item in plan if item.required and item.reviewer_id not in plan_carried]
+            # Deterministic checks first: when the gate cannot pass, launch nothing.
+            problems = [] if args.solo or args.codex_handoff else reviewer_plan.preflight(git_cwd.resolve(), scope, plan)
+            if problems:
+                print(json.dumps({"gate": "FAIL", "errors": problems, "preflight": {"ok": False, "errors": problems},
+                                  "launch": []}, sort_keys=True))
+                return 1
+            risk = reviewer_plan.risk_profile(scope)
+            routes = {item.reviewer_id: reviewer_plan.route_reviewer(item, risk) for item in plan if item.required}
+            prompts = canonical_prompts(git_cwd.resolve(), plan, scope) if interactive else None
+            plan_id = None
+            if interactive and prompts is not None:
+                identities_now = input_identity(git_cwd, args.phase, args.section, scope, plan)
+                plan_id = uuid4().hex
+                recorded = write_plan_record(git_cwd, {
+                    "schema": 1, "plan_id": plan_id, "feature": args.feature, "phase": args.phase,
+                    "section": args.section, "scope_id": scope.get("scope_id"),
+                    "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "identities": identities_now or {}, "carried": sorted(plan_carried),
+                    "prompts": {rid: hashlib.sha256(text.encode("utf-8")).hexdigest() for rid, text in prompts.items()},
+                })
+                if recorded is None:
+                    plan_id = None
             print(json.dumps({
                 "carried": [{"reviewer_id": rid, "from_receipt": c["carried_from"]} for rid, c in sorted(plan_carried.items())],
                 "phase": args.phase, "feature": args.feature, "scope_id": scope.get("scope_id"),
                 "reviewers": [item.to_dict() for item in plan],
+                "preflight": {"ok": True, "errors": []}, "risk": risk, "plan_id": plan_id,
                 **({"scope": scope, "prompt_scope": scope_prompt(scope)} if binding else {}),
-                "launch": [{"agent": item.reviewer_id, "lens": item.lens, "scope_id": item.scope_id} for item in required],
+                "launch": [{"agent": item.reviewer_id, "lens": item.lens, "scope_id": item.scope_id,
+                            "model": routes[item.reviewer_id]["model"], "budget": routes[item.reviewer_id],
+                            **({"prompt": prompts[item.reviewer_id]} if prompts and plan_id else {})}
+                           for item in required],
                 # The next command, verbatim: ids only, no verdict anywhere in it.
                 "collect": {
                     "invocations": {item.reviewer_id: f"<agentId printed by the {item.reviewer_id} Agent call's result>"
                                     for item in required},
-                    "command": collect_command(args, required),
+                    "command": collect_command(args, required, plan_id),
                 },
                 # Legacy --results shape, kept for harnesses that hand the gate the
                 # reviewers' JSON themselves. The verdict is a placeholder the gate
@@ -695,6 +827,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         collection = None
         identities = None
+        record = None
         exact: dict[str, dict] = {}
         session_id = None
         if args.collect:
@@ -712,6 +845,9 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("--invocations names reviewers the plan does not: " + ", ".join(unexpected))
             if not 0 <= args.wait <= 3600:
                 raise ValueError("--wait must be between 0 and 3600 seconds")
+            if args.carry and not args.plan_id and not binding:
+                raise ValueError("--carry needs the --plan-id printed by --plan: a PASS carries only "
+                                 "when its identity was recorded before launch")
         elif args.results is None:
             raise ValueError("--results is required (use --plan to see the expected shape)")
         if args.phase == "run" and args.section is None:
@@ -720,18 +856,39 @@ def main(argv: list[str] | None = None) -> int:
             session_id = str(UUID(hex=attempt)) if binding else os.environ.get("CLAUDE_CODE_SESSION_ID") or None
             if session_id is not None and not SESSION_ID_RE.match(session_id):
                 raise ValueError("CLAUDE_CODE_SESSION_ID is not a session id")
+            record = None
+            prompts = None
+            risk = reviewer_plan.risk_profile(scope)
+            routes = {item.reviewer_id: reviewer_plan.route_reviewer(item, risk) for item in plan if item.required}
             if not binding:
                 identities = input_identity(git_cwd, args.phase, args.section, scope, plan)
+                prompts = canonical_prompts(git_cwd.resolve(), plan, scope)
+                if args.plan_id:
+                    record = load_plan_record(git_cwd, args.plan_id, args.feature, args.phase, args.section, scope)
+                    if (identities is None or prompts is None or record["identities"] != identities
+                            or record["prompts"] != {rid: hashlib.sha256(t.encode("utf-8")).hexdigest()
+                                                     for rid, t in prompts.items()}):
+                        raise ValueError("the reviewed inputs changed between --plan and --collect: the reviewers "
+                                         "judged other inputs than the ones being certified; plan and launch again")
                 if args.carry and not args.solo and not args.codex_handoff:
                     exact = {rid: c for rid, c in exact_carry(args.root, git_cwd, args.feature, args.phase,
-                                                              args.section, scope, plan, identities).items()
+                                                              args.section, scope, plan, identities, prompts).items()
                              if rid not in invocations}
             scopes = {item.reviewer_id: item.scope_id for item in plan}
+            # Time budget: never wait longer than the slowest slot's own allowance.
+            wait = min(args.wait, max((r["max_seconds"] for r in routes.values()), default=args.wait)) if not binding else args.wait
             collection = panel_collect.collect(
                 invocations, scopes,
                 root=Path(binding["projects"]) if binding else (args.transcripts or panel_collect.projects_dir()),
-                session_id=session_id, wait=args.wait, native_scope=scope_prompt(scope) if binding else None,
+                session_id=session_id, wait=wait, native_scope=scope_prompt(scope) if binding else None,
+                prompts=prompts if record is not None else None,
             )
+            if not binding:
+                # Token/turn/time budgets are effective: a spent budget is an unavailable slot, never an approval.
+                for rid, collected in collection.items():
+                    over = reviewer_plan.budget_violation(routes[rid], collected.usage) if rid in routes else None
+                    if over and collected.state == panel_collect.COMPLETE:
+                        collected.state, collected.payload, collected.reason = panel_collect.FAILED, None, over
             raw_results = [collected_envelope(c) for c in collection.values()]
             if not binding and input_identity(git_cwd, args.phase, args.section, scope, plan) != identities:
                 raise ValueError("the reviewed worktree changed during panel collection")
@@ -816,13 +973,17 @@ def main(argv: list[str] | None = None) -> int:
         receipt, receipt_id, annotated = write_receipt(
             args.root, args.feature, args.phase, scope, panel, head, section=args.section, worktree=git_cwd,
             invocations=invocations if binding and collection is not None else None, binding=binding,
-            identities=identities if collection is not None and not binding and args.transcripts is None else None,
+            identities=identities if collection is not None and not binding and args.transcripts is None
+            and record is not None else None,
+            usage={rid: c.usage for rid, c in collection.items() if c.usage} if collection is not None else None,
             provenance=({**{rid: {"source": "claude", "invocation_id": inv, "session": session_id}
                             for rid, inv in invocations.items()},
                          **{rid: c["provenance"] for rid, c in exact.items()}}
                         if collection is not None and not binding else None),
         )
         output = panel.to_dict(root=git_cwd, feature=args.feature)
+        output["metrics"] = review_metrics(output, collection, exact)
+        output["findings"] = reviewer_plan.dedupe_findings(output.get("findings", []))
         if args.phase == "run" and panel.passed and receipt is not None and not annotated:
             # A recorded section PASS exists only with its annotation on the bound worktree's heading.
             output["gate"] = "FAIL"

@@ -6,6 +6,7 @@ and native Codex adapters consume the same in-memory plan and result contracts.
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import re
 import subprocess
@@ -286,6 +287,131 @@ def build_reviewer_prompt(item: ReviewerPlan, feature: str, referents: Mapping[s
             f"Exact scope ID: {item.scope_id}\nScope: {json.dumps(dict(item.scope), sort_keys=True)}\n"
             f"Criteria:\n{criteria}\nRead-only boundary: {item.definition.read_only}\n"
             f"Referents:\n{quoted}")
+
+
+# --- Deterministic review optimization (no inference) ---------------------------------------
+# Everything below is a pure function of the scope and the working tree: the same
+# inputs always give the same context, risk, route and budget. None of it can
+# remove a mandatory core reviewer or turn a spent budget into an approval.
+NON_CODE_PATH = re.compile(r"^(sdd/|docs/)|\.(md|txt|svg|png|jpg|jpeg|gif)$", re.IGNORECASE)
+SENSITIVE_PATH = re.compile(
+    r"(auth|secret|token|crypt|credential|permission|sandbox|subprocess|lifecycle|receipt|binding|"
+    r"panel|gate|hook|install|\.github/|\.claude-plugin/|\.codex-plugin/)", re.IGNORECASE)
+HIGH_RISK_CODE_FILES = 40
+# Steering/referent keywords each lens actually needs; no match falls back to all of them.
+LENS_REFERENTS = {
+    "sdd-architect": ("architect", "structure", "tech", "design", "project"),
+    "sdd-security": ("security", "trust", "privacy", "project"),
+    "sdd-qa": ("test", "quality", "project"),
+}
+# tier -> (max turns, max tokens, max seconds). QA runs the suite, so it gets extra turns.
+TIER_BUDGET = {"low": (30, 200_000, 600), "standard": (60, 500_000, 1200), "high": (100, 1_000_000, 2400)}
+QA_EXTRA_TURNS = 40
+
+
+def risk_profile(scope: Mapping[str, Any]) -> dict[str, Any]:
+    """Impact and risk of a scope from its file list alone."""
+    files = [str(path) for path in scope.get("files", ()) if isinstance(path, str)]
+    code = [path for path in files if not NON_CODE_PATH.search(path)]
+    sensitive = [path for path in code if SENSITIVE_PATH.search(path)]
+    if not files:
+        level, reason = "standard", "scope lists no files"
+    elif not code:
+        level, reason = "low", "documentation and assets only"
+    elif sensitive:
+        level, reason = "high", f"{len(sensitive)} security- or lifecycle-sensitive code path(s)"
+    elif len(code) > HIGH_RISK_CODE_FILES:
+        level, reason = "high", f"{len(code)} code files"
+    else:
+        level, reason = "standard", f"{len(code)} code file(s)"
+    return {"level": level, "reason": reason, "files": len(files), "code_files": len(code),
+            "sensitive_files": len(sensitive)}
+
+
+def route_reviewer(item: ReviewerPlan, risk: Mapping[str, Any]) -> dict[str, Any]:
+    """Capability, complexity and cost: model tier plus an effective turn/token/time budget.
+
+    The core reviewers keep running at every tier (the gate demands them); risk
+    only changes how much each may spend and whether a deeper model is advised.
+    """
+    tier = risk.get("level") if risk.get("level") in TIER_BUDGET else "standard"
+    turns, tokens, seconds = TIER_BUDGET[tier]
+    if item.reviewer_id == "sdd-qa":
+        turns += QA_EXTRA_TURNS
+    model = "opus" if tier == "high" and item.reviewer_id in ("sdd-security", "sdd-architect") else "sonnet"
+    return {"tier": tier, "model": model, "max_turns": turns, "max_tokens": tokens, "max_seconds": seconds}
+
+
+def budget_violation(route: Mapping[str, Any], usage: Mapping[str, Any] | None) -> str | None:
+    """Why a reviewer overspent its budget, or None. A violation is never an approval."""
+    if not usage:
+        return None
+    for key, limit, label in (("turns", "max_turns", "turns"), ("tokens", "max_tokens", "tokens"),
+                              ("seconds", "max_seconds", "seconds")):
+        spent = usage.get(key)
+        if isinstance(spent, (int, float)) and spent > route[limit]:
+            return f"budget exhausted: {label} {spent} > {route[limit]}"
+    return None
+
+
+def prepared_referents(root: Path, item: ReviewerPlan, feature: str, scope: Mapping[str, Any]) -> dict[str, str]:
+    """The minimal, deterministic context one reviewer is handed: pointers with digests, not file bodies."""
+    def entries(paths: list[str]) -> str:
+        lines = []
+        for path in paths:
+            try:
+                digest = hashlib.sha256((root / path).read_bytes()).hexdigest()[:12]
+            except OSError:
+                digest = "missing"
+            lines.append(f"{path} sha256:{digest}")
+        return "\n".join(lines) or "(none)"
+
+    refs = [str(path) for path in scope.get("referents", ()) if isinstance(path, str)]
+    base = f"sdd/changes/{feature}/"
+    steering = [path for path in refs if path.startswith("sdd/steering") or path == "sdd/project.md"]
+    keys = LENS_REFERENTS.get(item.reviewer_id)
+    chosen = [path for path in steering if keys and any(key in path.lower() for key in keys)] or steering
+    files = [str(path) for path in scope.get("files", ()) if isinstance(path, str)]
+    code = sum(1 for path in files if not NON_CODE_PATH.search(path))
+    requirements = [path for path in refs if path == base + "proposal.md"]
+    if item.reviewer_id == "sdd-qa":
+        requirements += [path for path in refs if path == base + "tasks.md"]
+    return {"requirements": entries(requirements),
+            "design": entries([path for path in refs if path == base + "design.md"]),
+            "steering": entries(chosen),
+            "scope": f"{len(files)} files ({code} code); read them from the reviewed range, not from this prompt"}
+
+
+def preflight(root: Path, scope: Mapping[str, Any], plan: Iterable[ReviewerPlan]) -> list[str]:
+    """Checks that decide the outcome without a single inference; any error means: launch nothing."""
+    errors = []
+    if not valid_scope_paths(scope):
+        errors.append("the scope lists no safe, repository-relative files or referents")
+    for item in plan:
+        if item.dispatch_status == "unavailable" or (item.required and item.definition is None):
+            errors.append(f"reviewer {item.reviewer_id} is unavailable: the gate would fail whatever the others report")
+    for path in scope.get("referents", ()) if isinstance(scope.get("referents"), list) else ():
+        if isinstance(path, str) and not (root / path).exists():
+            errors.append(f"referent {path} does not exist in the reviewed worktree")
+    return errors
+
+
+def _normal(text: Any) -> str:
+    return " ".join(str(text).lower().split())
+
+
+def dedupe_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merge the same defect reported by several reviewers; keeps the first, names the others."""
+    merged: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for finding in findings:
+        key = (_normal(finding.get("file")), _normal(finding.get("referent")), _normal(finding.get("what")))
+        if key in merged:
+            also = merged[key].setdefault("also_reported_by", [])
+            if finding.get("reviewer") not in also and finding.get("reviewer") != merged[key].get("reviewer"):
+                also.append(finding.get("reviewer"))
+        else:
+            merged[key] = dict(finding)
+    return list(merged.values())
 
 
 def actionable_finding(finding: Any, reviewer: str | None = None) -> dict[str, str] | None:

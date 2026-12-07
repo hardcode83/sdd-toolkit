@@ -77,6 +77,24 @@ records and still requires every planned reviewer's valid result. A pending FAIL
 keeps the panel failing; a receipt without identity, a changed tree, HEAD, scope
 or definition, or a missing session carries nothing.
 
+Interactive `--plan` also writes the **pre-launch record** (`<git common
+dir>/sdd/plans/<plan_id>.json`: per-slot input identity and canonical-prompt
+digest) and prints `plan_id`, the risk profile and, per slot in `launch`, the
+canonical `prompt` to pass **verbatim** to its Agent call, plus the advised
+`model` and `budget` (turns, tokens, seconds). Collect with `--plan-id <plan_id>`
+(`--carry` requires it): the gate compares each authenticated Agent call with
+that prompt and refuses the whole collection if the inputs changed since the
+plan (a PASS earned on tree A never certifies tree B). A collection without
+`--plan-id` still gates as before but records no identity, so nothing carries
+from it. Deterministic work runs before any inference: a failing `preflight`
+(unresolvable reviewer, unsafe scope, missing referent) returns an empty
+`launch` and exit 1. The prompt hands each lens only the referents it needs
+(digests, not bodies); the mandatory core reviewers always run. Budgets are
+effective: a reviewer whose measured turns, tokens or time exceed its budget is
+an unavailable slot, never a PASS. `--collect` prints `metrics` (measured
+consumption, duplicate findings merged with `also_reported_by`, unique findings
+per 100k tokens) and stores them per reviewer row in the receipt.
+
 The executable lifecycle boundary is `execute_lifecycle_panel()` (with the
 thin `run_panel()`, `review_panel()`, and `auto_panel()` entry points). Each
 entry point builds the plan, invokes the selected adapter, re-evaluates the

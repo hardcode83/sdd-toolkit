@@ -25,6 +25,7 @@ import json
 import os
 import re
 import time
+from datetime import datetime
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Mapping
@@ -57,10 +58,14 @@ class Collected:
     reason: str | None = None
     agent_id: str | None = None
     parent: str | None = None
+    usage: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {"reviewer_id": self.reviewer_id, "invocation_id": self.invocation_id,
-                "agent_id": self.agent_id, "state": self.state, "reason": self.reason}
+        out = {"reviewer_id": self.reviewer_id, "invocation_id": self.invocation_id,
+               "agent_id": self.agent_id, "state": self.state, "reason": self.reason}
+        if self.usage is not None:
+            out["usage"] = self.usage
+        return out
 
 
 @dataclass
@@ -251,8 +256,47 @@ def _identity_matches(agent_type: Any, reviewer_id: str) -> bool:
     return isinstance(agent_type, str) and agent_type in {reviewer_id, PLUGIN_PREFIX + reviewer_id}
 
 
+def _timestamp(row: Mapping[str, Any]) -> float | None:
+    value = row.get("timestamp")
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def measure_usage(rows: Iterable[dict]) -> dict[str, Any]:
+    """What one reviewer consumed, read from its own transcript: turns, tokens, wall-clock seconds."""
+    turns = tokens = cached = 0
+    seen: set[str] = set()
+    stamps = []
+    for row in rows:
+        stamp = _timestamp(row)
+        if stamp is not None:
+            stamps.append(stamp)
+        message = row.get("message")
+        if row.get("type") != "assistant" or not isinstance(message, dict):
+            continue
+        key = message.get("id")
+        if isinstance(key, str):
+            if key in seen:
+                continue
+            seen.add(key)
+        turns += 1
+        usage = message.get("usage")
+        if isinstance(usage, dict):
+            number = lambda name: usage.get(name) if isinstance(usage.get(name), int) \
+                and not isinstance(usage.get(name), bool) else 0  # noqa: E731
+            tokens += number("input_tokens") + number("output_tokens") + number("cache_creation_input_tokens")
+            cached += number("cache_read_input_tokens")
+    seconds = round(max(stamps) - min(stamps), 1) if len(stamps) > 1 else 0
+    return {"turns": turns, "tokens": tokens, "cached_tokens": cached, "seconds": seconds}
+
+
 def collect_one(reviewer_id: str, scope_id: str, invocation_id: str, root: Path,
-                session_id: str | None, native_scope: str | None = None) -> Collected:
+                session_id: str | None, native_scope: str | None = None,
+                expected_prompt: str | None = None) -> Collected:
     out = Collected(reviewer_id, invocation_id, FAILED)
     try:
         found = _locate(invocation_id, root, session_id)
@@ -317,12 +361,19 @@ def collect_one(reviewer_id: str, scope_id: str, invocation_id: str, root: Path,
     if native_scope is not None and native_scope not in str(call_input.get("prompt", "")).splitlines():
         out.reason = "the Agent prompt did not carry the full expected review scope"
         return out
+    if expected_prompt is not None and str(call_input.get("prompt", "")).strip() != expected_prompt.strip():
+        # A prompt that merely names the scope id says nothing about the inputs the reviewer saw.
+        out.reason = (f"the prompt of {reviewer_id}'s Agent call is not the canonical prompt the plan "
+                      "recorded for this slot: it cannot be attributed to the planned inputs")
+        return out
     # (b) the call's own result: an error or an interruption is a dead reviewer.
     result_text = _text(result.get("content")) if result else ""
     if result is not None and (result.get("is_error") or any(m in result_text for m in INTERRUPT_MARKERS)):
         out.reason = f"the Agent call for {reviewer_id} ended in an error or interruption: " + result_text[:160]
         return out
-    report, problem = _handback_report(_read_jsonl(located.session_dir / "subagents" / f"agent-{located.agent_id}.jsonl"))
+    agent_rows = _read_jsonl(located.session_dir / "subagents" / f"agent-{located.agent_id}.jsonl")
+    out.usage = measure_usage(agent_rows)
+    report, problem = _handback_report(agent_rows)
     if problem:
         out.reason = problem
         return out
@@ -346,17 +397,19 @@ def collect_one(reviewer_id: str, scope_id: str, invocation_id: str, root: Path,
 
 
 def _collect_guarded(reviewer_id: str, scope_id: str, invocation_id: str, root: Path,
-                     session_id: str | None, native_scope: str | None) -> Collected:
+                     session_id: str | None, native_scope: str | None,
+                     expected_prompt: str | None = None) -> Collected:
     """Collect one slot; a transcript record of an unexpected type fails only that slot."""
     try:
-        return collect_one(reviewer_id, scope_id, invocation_id, root, session_id, native_scope)
+        return collect_one(reviewer_id, scope_id, invocation_id, root, session_id, native_scope, expected_prompt)
     except (AttributeError, TypeError, KeyError) as exc:
         return Collected(reviewer_id, invocation_id, FAILED,
                          reason=f"the transcript records for {reviewer_id} are malformed: {type(exc).__name__}")
 
 
 def collect(invocations: Mapping[str, str], scopes: Mapping[str, str], *, root: Path,
-            session_id: str | None, wait: float = 0, poll: float = 5.0, native_scope: str | None = None) -> dict[str, Collected]:
+            session_id: str | None, wait: float = 0, poll: float = 5.0, native_scope: str | None = None,
+            prompts: Mapping[str, str] | None = None) -> dict[str, Collected]:
     """Collect every reviewer of `invocations` ({planned_reviewer_id: id}).
 
     `scopes` maps each planned reviewer to its exact scope id. Polls while any
@@ -367,7 +420,8 @@ def collect(invocations: Mapping[str, str], scopes: Mapping[str, str], *, root: 
         raise ValueError("the same invocation id is given for two reviewers")
     deadline = time.monotonic() + max(0.0, wait)
     while True:
-        collected = {rid: _collect_guarded(rid, scopes[rid], inv, root, session_id, native_scope)
+        collected = {rid: _collect_guarded(rid, scopes[rid], inv, root, session_id, native_scope,
+                                           prompts.get(rid) if prompts is not None else None)
                      for rid, inv in invocations.items()}
         agents = [c.agent_id for c in collected.values() if c.agent_id]
         if len(set(agents)) != len(agents):
