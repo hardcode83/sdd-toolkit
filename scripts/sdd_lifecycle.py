@@ -705,6 +705,31 @@ def launcher_binding(root: Path, attempt: str, digest: str | None = None) -> dic
     return attempt_binding(root, attempt, digest=digest or os.environ.get(ATTEMPT_DIGEST_ENV))
 
 
+def recomputed_scope_matches(change: Path, root: Path, receipt: dict, binding: dict) -> bool:
+    """Outside the launcher channel, the bound scope must equal what git yields.
+
+    The base branch and the PR_OPEN anchor come from the lifecycle state (and
+    `origin/HEAD` when published), never from the binding. An empty or narrowed
+    scope, an unresolvable base or a base that is the attempt's own branch fails closed.
+    """
+    from reviewer_panel import expected_scope
+
+    state = read_state(change) or {}
+    try:
+        base_branch = default_base(root, state)
+    except (LifecycleError, OSError, ValueError):
+        return False
+    published = git_text(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], root) or ""
+    if published.startswith("origin/") and published[len("origin/"):] != base_branch:
+        return False
+    if (not isinstance(base_branch, str) or not base_branch or base_branch != binding.get("base_branch")
+            or base_branch == binding.get("branch")):
+        return False
+    anchor = state.get("implementation_sha") if state.get("state") == "PR_OPEN" else None
+    scope = expected_scope(root, change.name, binding["scope_id"], receipt["sha"], base_branch, anchor)
+    return bool(scope and scope["files"] and binding.get("scope") == scope and receipt.get("scope") == scope)
+
+
 def ensure_panel_receipt(
     change: Path, root: Path, runner: Runner = subprocess.run, *, binding: dict | None = None,
 ) -> dict:
@@ -757,6 +782,13 @@ def ensure_panel_receipt(
 
                 projects = panel_collect.projects_dir()
                 binding = attempt_binding(root, receipt["attempt"], digest=receipt.get("binding_digest"))
+                # Digest agreement between two delegate-writable files is not
+                # provenance (decision A): the scope is recomputed from git.
+                if binding is not None and not recomputed_scope_matches(change, root, receipt, binding):
+                    raise LifecycleError(
+                        "The delegated panel's scope cannot be recomputed from a verifiable git base; "
+                        "refusing to certify on the binding file alone."
+                    )
         if (binding is None or binding["phase"] not in PANEL_RECEIPT_PHASES or binding["section"] is not None
                 or binding["feature"] != change.name):
             raise LifecycleError("No matching launcher binding for the delegated panel.")

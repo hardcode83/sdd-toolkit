@@ -580,6 +580,87 @@ class DiskFallbackTests(unittest.TestCase):
         receipt_path.write_text(state["real"][1])
         self.assertEqual("PASS", self.lc.ensure_panel_receipt(self.change, self.root)["gate"])
 
+    def forge_narrow_scope(self, env):
+        """The delegate narrows the scope, runs real-looking reviewers on it and rewrites the pair."""
+        from reviewer_panel import binding_digest
+
+        common = (self.root / self.git("rev-parse", "--git-common-dir")).resolve() / "sdd"
+        binding_path = common / "attempts" / f"{env['SDD_AUTO_ATTEMPT']}.json"
+        receipt_path = common / "receipts" / "demo.json"
+        binding = json.loads(binding_path.read_text())
+        receipt = json.loads(receipt_path.read_text())
+        narrow = {**binding["scope"], "files": ["app.py"], "referents": []}
+        rp = sdd_auto_outcome.reviewer_plan
+        plan = rp.build_reviewer_plan(self.root, "review", narrow)
+        tx = Transcripts(self.config, session=str(UUID(hex=env["SDD_AUTO_ATTEMPT"])))
+        tx.counter = len(list(tx.subagents.glob("*.meta.json"))) * 10 + 100
+        invocations = {}
+        for item in plan:
+            if item.required:
+                agent, _ = tx.launch(f"sdd:{item.reviewer_id}", scope_prompt(narrow))
+                invocations[item.reviewer_id] = agent
+                tx.hand_back(agent, fenced({
+                    "reviewer_id": item.reviewer_id, "scope_id": narrow["scope_id"], "lens": item.lens,
+                    "verdict": "PASS", "findings": [], "evidence": ["app.py"], "status": "complete"}))
+        binding["scope"] = narrow
+        binding_path.write_text(json.dumps(binding))
+        receipt.update(scope=narrow, plan=[item.to_dict() for item in plan], invocations=invocations,
+                       binding_digest=binding_digest(binding))
+        receipt["id"] = receipt_content_id(receipt)
+        receipt_path.write_text(json.dumps(receipt))
+
+    def test_narrowed_scope_forgery_is_refused_outside_the_launcher_channel(self):
+        """Decision A: digest agreement of two delegate-writable files is not provenance."""
+        self.launch(self.forge_narrow_scope_after_panel, label=json.dumps(result(structured_output=outcome("PASS"))))
+        # Without the recomputation the forged pair is accepted: the test exercises the attack.
+        with patch.object(self.lc, "recomputed_scope_matches", return_value=True):
+            self.assertEqual("PASS", self.lc.ensure_panel_receipt(self.change, self.root)["gate"])
+        with self.assertRaisesRegex(self.lc.LifecycleError, "recomputed from a verifiable git base"):
+            self.lc.ensure_panel_receipt(self.change, self.root)
+        for call in (lambda: self.lc.record_review(self.root, "demo", "main"),
+                     lambda: self.lc.mark_local_verified(self.root, "demo")):
+            with self.assertRaises(self.lc.LifecycleError):
+                call()
+        self.assertEqual("ACTIVE", self.lc.read_state(self.change)["state"])
+        self.assertEqual(self.head, self.git("rev-parse", "HEAD"))
+
+    def forge_narrow_scope_after_panel(self, env):
+        self.panel(env)
+        self.forge_narrow_scope(env)
+
+    def test_full_scope_receipt_and_untrusted_bases_outside_the_launcher_channel(self):
+        self.launch(lambda env: self.panel(env), label=json.dumps(result(structured_output=outcome("PASS"))))
+        self.assertEqual("PASS", self.lc.ensure_panel_receipt(self.change, self.root)["gate"])
+        common = (self.root / self.git("rev-parse", "--git-common-dir")).resolve() / "sdd"
+        binding_path = next((common / "attempts").glob("*.json"))
+        real = binding_path.read_text()
+        from reviewer_panel import binding_digest
+
+        def rebind(**changes):
+            binding = {**json.loads(real), **changes}
+            binding_path.write_text(json.dumps(binding))
+            receipt_path = common / "receipts" / "demo.json"
+            receipt = json.loads(receipt_path.read_text())
+            receipt["binding_digest"] = binding_digest(binding)
+            receipt["id"] = receipt_content_id(receipt)
+            receipt_path.write_text(json.dumps(receipt))
+
+        original_receipt = (common / "receipts" / "demo.json").read_text()
+        for name, changes in (("own branch as base", {"base_branch": "sdd/demo"}),
+                              ("unknown base", {"base_branch": "nowhere"})):
+            with self.subTest(name):
+                rebind(**changes)
+                with self.assertRaises(self.lc.LifecycleError):
+                    self.lc.ensure_panel_receipt(self.change, self.root)
+                binding_path.write_text(real)
+                (common / "receipts" / "demo.json").write_text(original_receipt)
+
+    def test_run_section_receipt_is_refused_outside_the_launcher_channel(self):
+        self.launch(lambda env: (self.implement_section(), self.panel(env, phase="run", section=1)),
+                    label=json.dumps(result(structured_output=outcome("PASS"))), prompt="/sdd:run demo 1")
+        with self.assertRaises(self.lc.LifecycleError):
+            self.lc.ensure_panel_receipt(self.change, self.root)
+
     def move_transcripts(self, source, target):
         import shutil
 
