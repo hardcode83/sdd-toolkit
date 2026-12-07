@@ -104,8 +104,15 @@ def _read_jsonl(path: Path) -> list[dict]:
 
 
 def _blocks(row: dict) -> list[dict]:
-    content = (row.get("message") or {}).get("content")
+    message = row.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
     return [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+
+
+def _input(block: Mapping[str, Any]) -> dict:
+    """A tool_use input, or an empty mapping when the transcript recorded another type."""
+    value = block.get("input")
+    return value if isinstance(value, dict) else {}
 
 
 def _text(content: Any) -> str:
@@ -159,6 +166,32 @@ def _parent_transcript(located: _Located) -> Path:
     return located.session_dir.parent / f"{located.session_dir.name}.jsonl"
 
 
+def native_lineage(located: _Located, session_id: str) -> bool:
+    """Check that the parent chain reaches the specific CLI session that was launched."""
+    if located.session_dir.name != session_id:
+        return False
+    main = located.session_dir.parent / f"{session_id}.jsonl"
+    if not main.is_file():
+        return False
+    seen = {located.agent_id}
+    parent = located.meta.get("parentAgentId")
+    while parent is not None:
+        if not isinstance(parent, str) or not AGENT_ID_RE.fullmatch(parent) or parent in seen:
+            return False
+        seen.add(parent)
+        found = _locate(parent, located.session_dir.parent.parent, session_id)
+        if len(found) != 1 or found[0].session_dir != located.session_dir:
+            return False
+        ancestor = found[0]
+        calls = [block for row in _read_jsonl(_parent_transcript(ancestor)) for block in _blocks(row)
+                 if block.get("type") == "tool_use" and block.get("id") == ancestor.meta.get("toolUseId")]
+        if (len(calls) != 1 or calls[0].get("name") not in AGENT_TOOLS
+                or _input(calls[0]).get("subagent_type") != ancestor.meta.get("agentType")):
+            return False
+        parent = ancestor.meta.get("parentAgentId")
+    return True
+
+
 def _handback_report(rows: Iterable[dict]) -> tuple[str | None, str | None]:
     """The delivered report, or (None, reason) when there is none or several.
 
@@ -171,7 +204,7 @@ def _handback_report(rows: Iterable[dict]) -> tuple[str | None, str | None]:
     for row in rows:
         for block in _blocks(row):
             if block.get("type") == "tool_use" and block.get("name") == HANDBACK_TOOL:
-                message = (block.get("input") or {}).get("message")
+                message = _input(block).get("message")
                 if isinstance(message, str):
                     calls[str(block.get("id"))] = message
             elif block.get("type") == "tool_result" and block.get("tool_use_id") in calls:
@@ -219,7 +252,7 @@ def _identity_matches(agent_type: Any, reviewer_id: str) -> bool:
 
 
 def collect_one(reviewer_id: str, scope_id: str, invocation_id: str, root: Path,
-                session_id: str | None) -> Collected:
+                session_id: str | None, native_scope: str | None = None) -> Collected:
     out = Collected(reviewer_id, invocation_id, FAILED)
     try:
         found = _locate(invocation_id, root, session_id)
@@ -237,6 +270,9 @@ def collect_one(reviewer_id: str, scope_id: str, invocation_id: str, root: Path,
     located = found[0]
     out.agent_id = located.agent_id
     meta = located.meta
+    if native_scope is not None and (session_id is None or not native_lineage(located, session_id)):
+        out.reason = "the invocation has no native lineage to the launched session"
+        return out
     # (a) trusted identity: what the harness recorded as the launched type.
     if not _identity_matches(meta.get("agentType"), reviewer_id):
         out.reason = (f"invocation {invocation_id} launched {meta.get('agentType')!r}, "
@@ -245,6 +281,10 @@ def collect_one(reviewer_id: str, scope_id: str, invocation_id: str, root: Path,
     tool_use_id = meta.get("toolUseId")
     if not isinstance(tool_use_id, str) or not tool_use_id:
         out.reason = f"the record of invocation {invocation_id} names no Agent tool_use"
+        return out
+    parent_agent = meta.get("parentAgentId")
+    if parent_agent is not None and (not isinstance(parent_agent, str) or not AGENT_ID_RE.fullmatch(parent_agent)):
+        out.reason = f"the record of invocation {invocation_id} names a malformed parent agent"
         return out
     parent_path = _parent_transcript(located)
     out.parent = str(parent_path)
@@ -261,7 +301,10 @@ def collect_one(reviewer_id: str, scope_id: str, invocation_id: str, root: Path,
     if call is None:
         out.reason = f"the Agent call {tool_use_id} is not in its parent transcript {parent_path.name}"
         return out
-    call_input = call.get("input") or {}
+    call_input = call.get("input")
+    if not isinstance(call_input, dict):
+        out.reason = f"the Agent call {tool_use_id} records a malformed input: {type(call_input).__name__}"
+        return out
     if call.get("name") not in AGENT_TOOLS or not _identity_matches(call_input.get("subagent_type"), reviewer_id) \
             or call_input.get("subagent_type") != meta.get("agentType"):
         out.reason = (f"the call {tool_use_id} is {call.get('name')}({call_input.get('subagent_type')!r}), "
@@ -270,6 +313,9 @@ def collect_one(reviewer_id: str, scope_id: str, invocation_id: str, root: Path,
     if scope_id not in str(call_input.get("prompt", "")):
         out.reason = (f"the prompt of {reviewer_id}'s Agent call does not carry the exact scope id "
                       f"{scope_id!r}: it was launched for another scope")
+        return out
+    if native_scope is not None and native_scope not in str(call_input.get("prompt", "")).splitlines():
+        out.reason = "the Agent prompt did not carry the full expected review scope"
         return out
     # (b) the call's own result: an error or an interruption is a dead reviewer.
     result_text = _text(result.get("content")) if result else ""
@@ -299,8 +345,18 @@ def collect_one(reviewer_id: str, scope_id: str, invocation_id: str, root: Path,
     return out
 
 
+def _collect_guarded(reviewer_id: str, scope_id: str, invocation_id: str, root: Path,
+                     session_id: str | None, native_scope: str | None) -> Collected:
+    """Collect one slot; a transcript record of an unexpected type fails only that slot."""
+    try:
+        return collect_one(reviewer_id, scope_id, invocation_id, root, session_id, native_scope)
+    except (AttributeError, TypeError, KeyError) as exc:
+        return Collected(reviewer_id, invocation_id, FAILED,
+                         reason=f"the transcript records for {reviewer_id} are malformed: {type(exc).__name__}")
+
+
 def collect(invocations: Mapping[str, str], scopes: Mapping[str, str], *, root: Path,
-            session_id: str | None, wait: float = 0, poll: float = 5.0) -> dict[str, Collected]:
+            session_id: str | None, wait: float = 0, poll: float = 5.0, native_scope: str | None = None) -> dict[str, Collected]:
     """Collect every reviewer of `invocations` ({planned_reviewer_id: id}).
 
     `scopes` maps each planned reviewer to its exact scope id. Polls while any
@@ -311,7 +367,8 @@ def collect(invocations: Mapping[str, str], scopes: Mapping[str, str], *, root: 
         raise ValueError("the same invocation id is given for two reviewers")
     deadline = time.monotonic() + max(0.0, wait)
     while True:
-        collected = {rid: collect_one(rid, scopes[rid], inv, root, session_id) for rid, inv in invocations.items()}
+        collected = {rid: _collect_guarded(rid, scopes[rid], inv, root, session_id, native_scope)
+                     for rid, inv in invocations.items()}
         agents = [c.agent_id for c in collected.values() if c.agent_id]
         if len(set(agents)) != len(agents):
             raise ValueError("two reviewers resolve to the same agent")

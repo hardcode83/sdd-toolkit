@@ -104,6 +104,11 @@ refer to the numbering in the change's `tasks.md`):
    it): "your final message is one JSON object with `reviewer_id`, `scope_id`,
    `lens`, `verdict`, `findings`, `evidence`, `status` — nothing else".
 
+   A headless section attempt uses `--plan`'s returned `scope` for
+   collection and copies its `prompt_scope` line verbatim into each reviewer
+   prompt. The launcher binds this scope to the requested section and the
+   committed Git range.
+
    **Ask the gate for the plan before launching, then let it collect the
    verdicts.** Never read the gate's source to learn its shapes (the first dense
    auto run spent turns grepping it). The sequence is three steps, each gate call
@@ -138,6 +143,15 @@ refer to the numbering in the change's `tasks.md`):
    annotated the heading. Read the findings from the gate's output; never ask a
    reviewer to explain itself in prose.
    - **Referent filter**: a finding without its referent (R#, design decision D#, or a quoted steering rule) is discarded — the agents are instructed this way, enforce it when synthesizing.
+   - **Read `panel_diagnostic` before opening the fix ladder.** On gate `FAIL`,
+     a `panel_incomplete` diagnostic names the slots that were not collected and
+     their causes. Keep every valid finding the gate returned. Recover the
+     pending slots first: relaunch only those reviewers and re-run the gate.
+     Start a fix round only from a complete panel's findings. If the same
+     operational cause persists after one comparable retry, record it with
+     `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/sdd_lifecycle.py" --root . block <feature> --phase run --type decision --title "Panel collection incomplete" --why "<slot causes>" --resume "/sdd:run <feature> <N>"`
+     and stop with `BLOCKED`. An operational failure consumes no fix round and
+     starts no implementer.
    - **Fix rounds are delegated too, and they climb a ladder.** Give the accepted findings (file:line, referent, what, fix direction) to a fresh implementer with the same contract as step 2, scoped to those findings; then re-run **only the reviewer(s) whose findings were fixed**, scoped to the fix.
      - **Round 1**: implementer on `model: sonnet` (the section's tier).
      - **Round 2**: implementer on `model: opus`, given the findings **and the round-1 implementer's report** — what it changed and, if it disagreed, why. The stronger model is bought for the case where the first fix missed the point, not for typing faster.

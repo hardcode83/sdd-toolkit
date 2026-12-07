@@ -140,6 +140,28 @@ class SectionReceiptTests(GateFixture):
         heading = next(l for l in self.tasks().splitlines() if l.startswith("## 1."))
         self.assertEqual(1, heading.count("panel:"))
 
+    def test_with_a_worktree_the_section_pass_is_annotated_there_and_not_under_root(self) -> None:
+        linked = self.root / ".claude" / "worktrees" / "section"
+        self.git("worktree", "add", "-q", "-b", "sdd/section-copy", str(linked))
+        self.addCleanup(self.git, "worktree", "remove", "--force", str(linked))
+        result = self.gate("--section", "1", "--worktree", str(linked), envelopes=self.envelopes(1))
+        self.assertEqual(0, result.returncode, result.stdout)
+        output = json.loads(result.stdout)
+        self.assertTrue(output["annotated"])
+        linked_tasks = (linked / "sdd" / "changes" / FEATURE / "tasks.md").read_text(encoding="utf-8")
+        self.assertIn(f"receipt:{output['receipt_id']}", linked_tasks.splitlines()[2])
+        self.assertEqual(TASKS, self.tasks())
+
+    def test_a_missing_or_repeated_heading_cannot_return_a_section_pass(self) -> None:
+        for tasks in (TASKS.replace("## 1. Domain", "## 9. Domain"),
+                      TASKS + "\n## 1. Domain again\n\n- [x] 1.9 Copy\n"):
+            with self.subTest(tasks=tasks.splitlines()[2]):
+                (self.change / "tasks.md").write_text(tasks, encoding="utf-8")
+                result = self.gate("--section", "1", envelopes=self.envelopes(1))
+                self.assertEqual(1, result.returncode, result.stdout)
+                self.assertEqual("FAIL", json.loads(result.stdout)["gate"])
+                self.assertNotIn("panel:", self.tasks())
+
 
 class UnverifiedAnnotationTests(GateFixture):
     def diagnose(self) -> list[str]:

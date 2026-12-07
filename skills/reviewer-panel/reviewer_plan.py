@@ -8,6 +8,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import re
+import subprocess
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -15,6 +16,7 @@ from typing import Any, Iterable, Mapping
 
 MANDATORY_CORE = ("sdd-architect", "sdd-security", "sdd-qa")
 VALID_PHASES = {"run", "review", "auto"}
+PANEL_INCOMPLETE = "panel_incomplete"
 FRONTMATTER = re.compile(r"\A---\n(?P<head>.*?)\n---\n(?P<body>.*)\Z", re.DOTALL)
 PROJECT_FRONTMATTER_FIELDS = {"name", "description", "model", "tools", "phases", "applies_to"}
 
@@ -100,10 +102,14 @@ class PanelResult:
     def passed(self) -> bool:
         return self.gate == "PASS"
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, root: Path | None = None, feature: str | None = None) -> dict[str, Any]:
         return {"plan": [p.to_dict() for p in self.plan],
                 "results": [r.to_dict() for r in self.results],
-                "gate": self.gate, "errors": list(self.errors)}
+                "gate": self.gate, "errors": list(self.errors),
+                **panel_channels([r.to_dict() for r in self.results], self.gate, self.errors,
+                                 (p.reviewer_id for p in self.plan if p.required),
+                                 scopes={p.reviewer_id: p.scope for p in self.plan},
+                                 root=root, feature=feature)}
 
 
 def _definition(raw: Mapping[str, Any], path: Path | None = None) -> ReviewerDefinition:
@@ -282,6 +288,129 @@ def build_reviewer_prompt(item: ReviewerPlan, feature: str, referents: Mapping[s
             f"Referents:\n{quoted}")
 
 
+def actionable_finding(finding: Any, reviewer: str | None = None) -> dict[str, str] | None:
+    if not isinstance(finding, Mapping):
+        return None
+    location = finding.get("file") or finding.get("location")
+    description = finding.get("what") or finding.get("reason")
+    referent = finding.get("referent")
+    identity = reviewer or finding.get("reviewer")
+    if not all(isinstance(value, str) and value.strip()
+               for value in (location, referent, description, identity)) or location == "?":
+        return None
+    line = finding.get("line")
+    if isinstance(line, int) and not isinstance(line, bool) and line > 0 and ":" not in location:
+        location = f"{location}:{line}"
+    severity = finding.get("severity")
+    return {"reviewer": identity, "severity": severity if severity in ("high", "medium", "low") else "medium",
+            "file": location, "referent": referent, "what": description,
+            "fix": str(finding.get("fix") or "")}
+
+
+def valid_scope_paths(scope: Mapping[str, Any]) -> bool:
+    paths = [scope.get("files", []), scope.get("referents", [])]
+    return (any(paths) and all(isinstance(group, list) and all(
+        isinstance(path, str) and path and Path(path).as_posix() == path
+        and not Path(path).is_absolute() and ".." not in Path(path).parts and path != "."
+        for path in group) for group in paths))
+
+
+def finding_in_scope(finding: Mapping[str, str], scope: Mapping[str, Any], root: Path, feature: str) -> bool:
+    match = re.fullmatch(r"(.+):([1-9]\d{0,8})", finding["file"])
+    if match is None:
+        return False
+    path, line = match.groups()
+    if not valid_scope_paths(scope) or path not in [*scope.get("files", []), *scope.get("referents", [])]:
+        return False
+    location = (root / path).resolve()
+    if not location.is_relative_to(root.resolve()):
+        return False
+    try:
+        current = location.read_text(encoding="utf-8").splitlines() if location.is_file() else []
+        if int(line) > len(current):
+            review_range = scope.get("range")
+            if (path not in scope.get("files", []) or not isinstance(review_range, list)
+                    or len(review_range) != 2 or not all(isinstance(sha, str)
+                    and re.fullmatch(r"[a-f0-9]{40,64}", sha) for sha in review_range)):
+                return False
+            base = subprocess.run(["git", "show", f"{review_range[0]}:{path}"], cwd=root,
+                                  capture_output=True, text=True, check=False)
+            if base.returncode or int(line) > len(base.stdout.splitlines()):
+                return False
+        change = root / "sdd" / "changes" / feature
+        referent = finding["referent"].strip()
+        ids = re.fullmatch(r"[RD][1-9]\d*(?:\.\d+)*(?:\s*[,;/]\s*[RD][1-9]\d*(?:\.\d+)*)*", referent)
+        if ids:
+            for identifier in re.findall(r"[RD][1-9]\d*(?:\.\d+)*", referent):
+                filename = "proposal.md" if identifier.startswith("R") else "design.md"
+                document = (change / filename).read_text(encoding="utf-8")
+                heading, *clause = identifier.split(".")
+                section = re.search(r"^#{1,6}\s+" + re.escape(heading) + r"\b[^\n]*\n((?:(?!^#{1,6}\s).|\n)*)",
+                                    document, re.MULTILINE)
+                if section is None or (clause and not re.search(
+                        r"^\s*" + re.escape(clause[0]) + r"\.\s", section[1], re.MULTILINE)):
+                    return False
+            return True
+        quote = re.fullmatch(r'["“](.+)["”]', referent)
+        steering = root / "sdd" / "steering"
+        return bool(quote and any(
+            quote[1] in candidate.read_text(encoding="utf-8")
+            for candidate in steering.glob("*.md") if candidate.resolve().is_relative_to(root.resolve())))
+    except (OSError, UnicodeError):
+        return False
+
+
+def panel_channels(
+    rows: Iterable[Mapping[str, Any]], gate: str, errors: Iterable[str] = (),
+    expected: Iterable[str] = MANDATORY_CORE, *,
+    scopes: Mapping[str, Mapping[str, Any]] | None = None,
+    root: Path | None = None, feature: str | None = None,
+) -> dict[str, Any]:
+    """Describe collection failures and actionable findings without changing the gate."""
+    findings = []
+    slots = {}
+    seen = set()
+    for row in rows:
+        identity = row.get("reviewer_id")
+        if not isinstance(identity, str) or not identity:
+            continue
+        if identity in seen:
+            slots[identity] = "duplicate reviewer result"
+        seen.add(identity)
+        reported = row.get("findings")
+        reported = reported if isinstance(reported, list) else []
+        if row.get("status") != "complete" or row.get("collection_status") != "collected":
+            legacy_reason = next((f["reason"] for f in reported if isinstance(f, Mapping)
+                                  and f.get("reason") and not f.get("referent")), None)
+            slots[identity] = str(row.get("reason") or legacy_reason
+                                  or row.get("collection_status") or row.get("status")
+                                  or "missing collection status")
+        elif row.get("verdict") == "FAIL":
+            complete = [actionable_finding(f, identity) for f in reported]
+            if scopes is not None and root is not None and feature is not None:
+                scope = scopes.get(identity, {})
+                complete = [f if f is not None and finding_in_scope(f, scope, root, feature)
+                            else None for f in complete]
+            findings.extend(f for f in complete if f is not None)
+            if not complete or any(f is None for f in complete):
+                slots[identity] = "FAIL result contains missing or incomplete findings"
+        elif row.get("verdict") != "PASS":
+            slots[identity] = "invalid reviewer verdict"
+    for identity in sorted(set(expected) - seen):
+        slots[identity] = "missing reviewer result"
+    # The gate normally lists one 'did not pass' error for every semantic FAIL.
+    # Other errors describe a failure of the panel itself.
+    panel_errors = [err for err in errors if not err.startswith("reviewer did not pass: ")]
+    diagnostic = None
+    if slots or panel_errors or (gate == "FAIL" and not findings):
+        diagnostic = {"class": PANEL_INCOMPLETE,
+                      "slots": [{"reviewer_id": identity, "reason": cause}
+                                for identity, cause in slots.items()]}
+        if panel_errors or not slots:
+            diagnostic["reason"] = "; ".join(panel_errors) or "FAIL without actionable findings"
+    return {"findings": findings, "panel_diagnostic": diagnostic}
+
+
 def normalize_reviewer_result(payload: Mapping[str, Any], item: ReviewerPlan) -> ReviewerResult:
     if not isinstance(payload, Mapping):
         raise ValueError("malformed transport result")
@@ -297,8 +426,8 @@ def normalize_reviewer_result(payload: Mapping[str, Any], item: ReviewerPlan) ->
         raise ValueError("findings and evidence must be lists")
     if payload["verdict"] == "FAIL" and not payload["findings"]:
         raise ValueError("FAIL requires a finding")
-    if payload["verdict"] == "PASS" and not payload["evidence"]:
-        raise ValueError("PASS requires in-scope evidence")
+    if payload["verdict"] == "PASS" and (payload["findings"] or not payload["evidence"]):
+        raise ValueError("PASS requires in-scope evidence and an empty findings list")
     allowed_evidence = {str(path) for path in item.scope.get("files", ())}
     allowed_evidence.update(str(path) for path in item.scope.get("referents", ()))
     if any(not isinstance(e, str) or e not in allowed_evidence for e in payload["evidence"]):
@@ -307,7 +436,7 @@ def normalize_reviewer_result(payload: Mapping[str, Any], item: ReviewerPlan) ->
 
 
 def synthesize_unavailable_result(item: ReviewerPlan, reason: str) -> ReviewerResult:
-    return ReviewerResult(item.reviewer_id, item.scope_id, "FAIL", [{"reason": reason}], [], "unavailable", "unavailable", reason, item.lens)
+    return ReviewerResult(item.reviewer_id, item.scope_id, "FAIL", [], [], "unavailable", "unavailable", reason, item.lens)
 
 
 def evaluate_panel_gate(plan: Iterable[ReviewerPlan], results: Iterable[ReviewerResult], *, registry_valid: bool = True) -> PanelResult:
@@ -342,8 +471,8 @@ def evaluate_panel_gate(plan: Iterable[ReviewerPlan], results: Iterable[Reviewer
             if any(not isinstance(e, str) or not e for e in result.evidence):
                 errors.append(f"reviewer evidence entries are malformed: {result.reviewer_id}")
                 continue
-            if any(not isinstance(f, (str, Mapping)) or not f for f in result.findings):
-                errors.append(f"reviewer finding entries are malformed: {result.reviewer_id}")
+            if result.findings:
+                errors.append(f"PASS contains findings: {result.reviewer_id}")
                 continue
             allowed = {str(path) for path in item.scope.get("files", ())}
             allowed.update(str(path) for path in item.scope.get("referents", ()))

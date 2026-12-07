@@ -174,7 +174,7 @@ class HappyPathTests(CollectFixture):
         ids = self.launch_panel(parent=fork_transcript, parent_agent=fork)
         self.assertEqual(0, self.collect(ids).returncode)
 
-    def test_pass_with_findings_is_judged_exactly_as_the_legacy_path_judges_it(self) -> None:
+    def test_pass_with_findings_fails_in_collection_and_legacy_paths(self) -> None:
         noted = lambda rid: fenced(payload(rid, self.scope_id, findings=[{"what": "minor", "referent": "R1"}]))  # noqa: E731
         collected = self.collect(self.launch_panel(noted))
         legacy = self.gate("--section", "1", envelopes=[
@@ -182,8 +182,8 @@ class HappyPathTests(CollectFixture):
              "payload": payload(rid, self.scope_id, findings=[{"what": "minor", "referent": "R1"}])} for rid in LENSES])
         self.assertEqual(legacy.returncode, collected.returncode)
         self.assertEqual(json.loads(legacy.stdout)["gate"], self.output(collected)["gate"])
-        findings = {r["reviewer_id"]: r["findings"] for r in self.output(collected)["results"]}
-        self.assertEqual([{"what": "minor", "referent": "R1"}], findings["sdd-qa"])
+        self.assertEqual(1, collected.returncode)
+        self.assertIn("empty findings list", self.reason(collected, "sdd-qa"))
 
     def test_a_fail_verdict_is_collected_as_a_fail(self) -> None:
         verdicts = lambda rid: fenced(payload(rid, self.scope_id, "FAIL" if rid == "sdd-qa" else "PASS"))  # noqa: E731
@@ -242,6 +242,31 @@ class FailClosedTests(CollectFixture):
         self.assertIn("never reconstruct the verdict by hand", self.reason(result, "sdd-qa"))
         states = {c["reviewer_id"]: c["state"] for c in self.output(result)["collection"]}
         self.assertEqual("pending", states["sdd-qa"])
+
+    def test_malformed_transcript_fields_fail_one_slot_and_keep_a_valid_finding(self) -> None:
+        finding = {"severity": "medium", "file": "src/a.py", "line": 1, "referent": "R1",
+                   "what": "wrong output", "fix": "correct the output"}
+        reports = lambda rid: fenced(payload(rid, self.scope_id, "FAIL", findings=[finding])  # noqa: E731
+                                     if rid == "sdd-architect" else payload(rid, self.scope_id))
+        ids = self.launch_panel(reports)
+        rows = [json.loads(line) for line in self.tx.main.read_text(encoding="utf-8").splitlines() if line.strip()]
+        for row in rows:
+            for block in row["message"]["content"] if isinstance(row["message"]["content"], list) else []:
+                if block.get("type") == "tool_use" and block["input"].get("subagent_type") == "sdd:sdd-qa":
+                    block["input"] = "not an object"
+        rows.append({"type": "user", "message": "plain text instead of an object"})
+        self.tx.main.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        self.tx.append(self.tx.subagents / f"agent-{ids['sdd-security']}.jsonl",
+                       {"type": "assistant", "message": ["not", "an", "object"]})
+        result = self.collect(ids)
+        self.assertEqual(1, result.returncode, result.stdout)
+        out = self.output(result)
+        self.assertIn("malformed input", self.reason(result, "sdd-qa"))
+        self.assertEqual(["sdd-qa"], [slot["reviewer_id"] for slot in out["panel_diagnostic"]["slots"]])
+        self.assertEqual([("sdd-architect", "src/a.py:1", "R1")],
+                         [(f["reviewer"], f["file"], f["referent"]) for f in out["findings"]])
+        security = next(r for r in out["results"] if r["reviewer_id"] == "sdd-security")
+        self.assertEqual(("PASS", "complete"), (security["verdict"], security["status"]))
 
     def test_an_undelivered_handback_is_not_a_report(self) -> None:
         ids = self.launch_panel(lambda rid: None if rid == "sdd-qa" else fenced(payload(rid, self.scope_id)))
