@@ -21,8 +21,8 @@
 
 ## 4. Verification
 
-- [ ] 4.1 Ejecutar `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -v` desde el worktree de implementación. [R1, R2, R3]
-- [ ] 4.2 Ejecutar `python3 scripts/validate_toolkit.py all` con `PYTHONDONTWRITEBYTECODE=1` desde el worktree de implementación. [R1, R2, R3]
+- [x] 4.1 Ejecutar `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -v` desde el worktree de implementación. [R1, R2, R3]
+- [x] 4.2 Ejecutar `python3 scripts/validate_toolkit.py all` con `PYTHONDONTWRITEBYTECODE=1` desde el worktree de implementación. [R1, R2, R3]
 
 ## Implementation Notes
 
