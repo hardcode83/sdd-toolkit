@@ -22,3 +22,10 @@ One entry per pending item (shared rule 5): `decision` needs a human before the 
 - **type**: decision
 - **what & why**: La revisión independiente (Claude, solo lectura) y su única re-revisión devolvieron REVISE. Quedan abiertos el canal del vínculo de intento, la fuente de propiedad de archivos y rango por sección, y la frontera de confianza de los transcripts. Están en las preguntas abiertas de design.md con una propuesta recomendada. Bloquean la sección 1 y el carry de la sección 2.
 - **exact resume command**: /sdd:design optimization-panel-recovery-and-verification
+
+## Seccion 1: camino sin lanzador (ship/receipt) confia en par binding+receipt escribible
+
+- **phase**: run
+- **type**: decision
+- **what & why**: Tras dos rondas (Sonnet, Opus) el panel de la seccion 1 (SHA bb35c3c) tiene QA PASS, architect FAIL low (DESIGN-CONFLICT) y security FAIL high. Persiste el mismo punto: fuera del canal del lanzador, ensure_panel_receipt verifica el binding contra el digest del propio receipt; ambos viven en <git-common-dir>/sdd/ y el proceso delegado puede reescribirlos, y el scope del binding no se recalcula desde git. Opciones: A) recalcular el scope desde git con expected_scope(base) y exigir igualdad con binding.scope; B) que el lanzador persista el digest fuera del estado escribible por el delegado y rechazar certificacion sin ese digest; C) documentar el residuo como desviacion de la decision 1.
+- **exact resume command**: /sdd:run optimization-panel-recovery-and-verification 1

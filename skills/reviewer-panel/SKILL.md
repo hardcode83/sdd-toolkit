@@ -68,7 +68,14 @@ on the section heading — it is the only writer of that marker (ADR 0008).
 gate, HEAD, one row per reviewer with its verdict and, for a PASS, the payload.
 `mark-local-verified` and `mark-recertified` refuse without a PASS receipt at
 HEAD; `--carry` reuses the recorded PASS verdicts for reviewers not relaunched
-when only non-code changed since the receipt (ADR 0007).
+when only non-code changed since the receipt (ADR 0007). A section's receipt
+(`<feature>-run-<N>.json`) also records per PASS slot an input identity and its
+native provenance: `--plan --carry` lists the exactly-reusable slots under
+`carried` and `launch` holds only the pending ones; `--collect --carry` applies
+the same predicate, re-authenticates each carried PASS against the runtime's
+records and still requires every planned reviewer's valid result. A pending FAIL
+keeps the panel failing; a receipt without identity, a changed tree, HEAD, scope
+or definition, or a missing session carries nothing.
 
 The executable lifecycle boundary is `execute_lifecycle_panel()` (with the
 thin `run_panel()`, `review_panel()`, and `auto_panel()` entry points). Each

@@ -47,7 +47,9 @@ what you ran, and what you could not reach.
    expected response). A test that merely touches the file doesn't count.
    Missing/ceremonial → finding.
 3. **Does it hold?** Run the relevant tests (commands from `project.md` —
-   scope them, don't run the world). Then try to break it: boundary values,
+   scope them, don't run the world; the global Verification suite belongs to the
+   run coordinator — repeat a command only with a stated doubt or because its
+   inputs changed). Then try to break it: boundary values,
    empty/duplicate inputs, the IF/WHILE conditions of the EARS clause,
    concurrent or repeated triggers if cheap to simulate. You may write
    throwaway probes under /tmp, never in the repo.

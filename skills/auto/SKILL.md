@@ -299,7 +299,7 @@ Then, for the feature at hand:
    unknown token, a reply cut off by a budget, a write detected by the design
    skill's write guard — or no fresh-context reviewer
    → BLOCK (fail closed: auto has no human gate to fall back on). Commit: `sdd(<feature>): design`.
-4. **tasks** — follow the tasks skill. Approval substitute: verify every R#
+4. **tasks** — follow the tasks skill (its `Verification` section is executed once by the run coordinator through `sdd_run_verification.py`, never by an implementer). Approval substitute: verify every R#
    is covered by at least one task (the skill already requires this — here
    it's a hard check). Commit: `sdd(<feature>): tasks`.
 5. **run** — follow the run skill (one fresh implementer subagent per section
