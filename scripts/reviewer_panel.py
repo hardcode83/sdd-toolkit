@@ -274,6 +274,7 @@ def scope_prompt(scope: dict) -> str:
 def verified_attempt_panel(
     receipt: dict, root: Path, *, feature: str, phase: str, scope_id: str,
     section: int | None, attempt: str, sha: str, binding: dict | None,
+    projects: Path | None = None,
 ):
     """Rebuild the plan from the launcher's binding and verify native reviewer deliveries."""
     if binding is None or not valid_binding(binding, root):
@@ -321,7 +322,8 @@ def verified_attempt_panel(
     try:
         collection = panel_collect.collect(
             invocations, {identity: item.scope_id for identity, item in required.items()},
-            root=Path(binding["projects"]), session_id=str(UUID(hex=attempt)),
+            root=projects if projects is not None else Path(binding["projects"]),
+            session_id=str(UUID(hex=attempt)),
             native_scope=scope_prompt(scope),
         )
     except (OSError, ValueError):

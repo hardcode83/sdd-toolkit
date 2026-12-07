@@ -739,9 +739,15 @@ def ensure_panel_receipt(
     if "attempt" in receipt:
         from reviewer_panel import verified_attempt_panel
 
+        # Outside a launcher channel (ship, receipt) the binding file and the
+        # receipt are both writable by a delegated process, so their agreement
+        # proves nothing: the transcripts root is pinned to the native runtime
+        # record and the binding's own `projects` is ignored.
+        projects = None
         if binding is None:
-            # Outside a launcher channel (ship, receipt) the receipt's own digest
-            # is an integrity check of the binding it was written under.
+            import panel_collect
+
+            projects = panel_collect.projects_dir()
             digest = None if attempt == receipt["attempt"] else receipt.get("binding_digest")
             binding = launcher_binding(root, receipt["attempt"], digest)
         if (binding is None or binding["phase"] not in PANEL_RECEIPT_PHASES or binding["section"] is not None
@@ -750,6 +756,7 @@ def ensure_panel_receipt(
         panel = verified_attempt_panel(
             receipt, root, feature=change.name, phase=binding["phase"], scope_id=binding["scope_id"],
             section=None, attempt=receipt["attempt"], sha=binding["base"], binding=binding,
+            projects=projects,
         )
         if panel is None or not panel.passed:
             raise LifecycleError("The delegated panel's PASS evidence is incomplete or invalid.")
@@ -764,7 +771,10 @@ def ensure_panel_receipt(
     if not receipt_covers(root, receipt, head, runner):
         raise LifecycleError(
             f"The panel receipt certifies {str(receipt.get('sha'))[:12]} but HEAD is "
-            f"{head[:12]} and code changed in between. Re-run the panel on HEAD."
+            f"{head[:12]} and code changed in between. Re-run the panel on HEAD"
+            + ("." if "attempt" in receipt else
+               " (`reviewer_panel.py --phase review --carry` reuses the PASS verdicts when only "
+               "documents changed).")
         )
     return receipt
 

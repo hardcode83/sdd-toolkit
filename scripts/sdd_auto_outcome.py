@@ -596,7 +596,7 @@ def attempt_blocks(
         phases = [line for line in lines if line.startswith("- **phase**: ")]
         target = resolve_scope(resumes[0], None, None, None, None) if len(resumes) == 1 else None
         if (not (entry.blocks_locally or entry.kind == "deferred") or len(phases) != 1 or target is None
-                or target.feature != scope.feature
+                or target.feature != scope.feature or resumes[0] != resume_command(target)
                 or scope.phase != "auto" and (phases[0] != f"- **phase**: {scope.phase}"
                                               or target.phase != scope.phase or target.section != scope.section)):
             return None
