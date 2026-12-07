@@ -143,7 +143,8 @@ What the recipe does, and why each part is there (measured on Claude Code
   script refuses `--model haiku`; Sonnet is the default, Opus when the phase
   deserves it.
 - `--json-schema`: the sub-session ends with an **outcome object** (`outcome`
-  PASS/BLOCKED/FAILED, `next_command`, `decisions`, `summary`). That is what
+  PASS/BLOCKED/FAILED, `next_command`, `decisions`, `summary`, and the review's
+  optional `panel_diagnostic` and `findings`). That is what
   reaches this conversation — not its prose, not its diffs.
 - `SDD_AUTO_DELEGATED=1` and `SDD_AUTO=1` in the environment, plus a system
   prompt that says the session runs unattended. Any phase skill's "under
@@ -156,14 +157,15 @@ disk (`STATE.md`, `BLOCKED.md`, `tasks.md`) before acting on it:
 |---|---|---|
 | `PASS` | the phase reports success | verify on disk; continue the pipeline |
 | `BLOCKED` | the sub-session wrote `BLOCKED.md` | adopt it; next feature |
-| `FAILED` | the phase ran and its verdict is negative | for review: run the **fix ladder** of step 6 (two rounds, then `decision`); for any other phase: BLOCK the feature |
+| `FAILED` | the phase returned a negative verdict | for review, check `panel_diagnostic` first and follow step 6. Other phases block the feature |
 | `DENIED` | `permission_denials` is non-empty | **not a decision — configuration**: `deferred` entry with the exact denied command(s) so the user adds the rule; never retry blind |
-| `ERROR` | API error, budget or turn limit, abnormal end | if the reason names a rate limit or usage window, wait for it (the message says when) and retry the same launch **once**; otherwise retry once immediately; then `deferred` with the reason |
-| `INCOMPLETE` | ended without an outcome object **and** nothing on disk says otherwise | with `--feature`, the script already rebuilt the verdict from the receipt, `STATE.md` and `BLOCKED.md` (measured: every headless review of a real run ended with zero turns and a complete receipt); a bare `INCOMPLETE` means no evidence at all — treat as `FAILED` |
-| `UNAVAILABLE` | no `claude` on PATH, or it could not start | run that phase **inline** and say so in the report — a cost optimisation never aborts a run |
+| `ERROR` | quota, timeout, budget or turn limit, abnormal exit | preserve the reason. If it names a quota window, wait for the stated reset. Retry the same launch **once**, then write a `deferred` BLOCKED entry with the cause and exact resume command |
+| `INCOMPLETE` | the fork ended without a usable outcome | follow `recovery` when supplied. Treat `historical_evidence` as a resume input. Apply the operational retry and BLOCKED path in step 6 when there's insufficient evidence |
+| `UNAVAILABLE` | no `claude` on PATH or the process could not start | run that phase **inline** and record the fallback. If the phase still cannot proceed, persist the startup cause and exact resume command with `sdd_lifecycle.py block` |
 
-A `PASS` that the disk does not confirm (no `STATE.md` milestone, unchecked
-tasks) is `FAILED`: evidence over claims, as in rule 8.
+Verify a reported `PASS` against the phase's disk evidence. When only a
+current panel PASS exists, complete the canonical lifecycle recovery before
+continuing.
 
 ## Per-feature pipeline
 
@@ -217,7 +219,13 @@ mode, no prompts, outcome object at the end).
 - **Read the outcome from disk**, never from the sub-session's prose:
   `STATE.md` (`PR_OPEN`, `READY_FOR_PR`, `MERGED`) and `BLOCKED.md` are the
   facts; the outcome object is a summary for the human. Fold both into your
-  report, and act on the `AUTO_OUTCOME` line per the table above.
+  report, and act on the `AUTO_OUTCOME` line per the table above. The launcher
+  snapshots the feature's worktree before the session and compares it after:
+  without an envelope it recovers only a verified lifecycle transition or a
+  `BLOCKED.md` entry carrying this attempt (`SDD_AUTO_FEATURE_ATTEMPT`) with one
+  resume command for the feature. Unchanged evidence comes back as
+  `historical_evidence` (resume input only), and an explicit `BLOCKED` or
+  `FAILED` is never promoted to `PASS`.
 - **Between features, re-read the frontier here** — that is the orchestration
   that cannot be delegated, since closing one feature opens others.
 - **Fallback**: `AUTO_OUTCOME: UNAVAILABLE` (no `claude` on PATH, or it could
@@ -291,7 +299,7 @@ Then, for the feature at hand:
    unknown token, a reply cut off by a budget, a write detected by the design
    skill's write guard — or no fresh-context reviewer
    → BLOCK (fail closed: auto has no human gate to fall back on). Commit: `sdd(<feature>): design`.
-4. **tasks** — follow the tasks skill. Approval substitute: verify every R#
+4. **tasks** — follow the tasks skill (its `Verification` section is executed once by the run coordinator through `sdd_run_verification.py`, never by an implementer). Approval substitute: verify every R#
    is covered by at least one task (the skill already requires this — here
    it's a hard check). Commit: `sdd(<feature>): tasks`.
 5. **run** — follow the run skill (one fresh implementer subagent per section
@@ -307,21 +315,40 @@ Then, for the feature at hand:
    feature's working directory:
 
    ```bash
-   python3 "${CLAUDE_PLUGIN_ROOT}/scripts/sdd_auto_outcome.py" run "/sdd:review <feature>. The base branch is <BASE>; do not ask about it." --cwd <feature working directory> --feature <feature>
+   python3 "${CLAUDE_PLUGIN_ROOT}/scripts/sdd_auto_outcome.py" run "/sdd:review <feature>. The base branch is <BASE>." --cwd <feature working directory> --feature <feature> --json --review-repairs <completed repair rounds>
    ```
 
-   Then **read the result from disk, not from the prose it printed** (rule 11,
-   and rule 8's evidence-over-claims): `STATE.md` at `READY_FOR_PR` with a
-   recorded `implementation_sha` is the pass. A `BLOCKED.md` written by the
-   sub-session is a real block — adopt it and move on to the next feature.
-   `DENIED`, `ERROR` and `INCOMPLETE` follow the headless-recipe table.
+   Then read the result from disk, not from the prose it printed: check
+   `kind`, `panel_diagnostic` and `findings`. A fork can finish without
+   its envelope. The launcher compares its initial HEAD, STATE, pending entries
+   and receipt with the evidence left by the current attempt. A receipt under
+   `historical_evidence` can inform resumption only. Verify a current PASS
+   against the receipt and `sdd_lifecycle.py validate-ship <feature>`.
 
-   **`FAILED` is not a block yet — it is the start of the review fix ladder.**
-   Measured on 84 features of a real project, 52 needed more than one review
-   session and one needed ten remediation rounds; more than half of all review
-   spend was re-review. A FAIL at feature scale is the normal case, so auto
-   fixes it the way `/sdd:run` fixes a section (step 3 of that skill), from the
-   `findings` the outcome object carries — never from the review's prose:
+   Follow the JSON `review_action` from that command. Set
+   `--review-repairs 0` initially and increment it only after an implementer
+   repair. `complete_lifecycle` supplies the exact canonical recovery command.
+
+   **Recover the panel before opening a repair round.** On `recover_panel`,
+   preserve actionable findings and use the named pending slots and their
+   causes to begin recovery. In a live collection, keep complete results only
+   when their Agent IDs still resolve in the same native collection. When the
+   session has ended, give the next review the pending-slot causes and retained
+   findings and require a fresh panel. Retry once under the same conditions.
+   The launcher keeps the repetition key (class, slots, reason, HEAD) under
+   `<git-common-dir>/sdd/panel-retry/` and compares the next attempt with it.
+   When the comparable retry repeats the key, `review_action` returns
+   `block_operational` (`repeated: true`): execute its exact
+   `block_if_repeated` command and report `BLOCKED`. The command's phase and
+   resume come from the launched scope (`/sdd:run <feature> <N>` for a
+   section). Operational recovery uses
+   zero implementer rounds and writes zero lifecycle milestones.
+
+   **`FAILED` is not a block yet** when the panel is complete: a complete
+   panel's `repair` action opens the fix ladder and supplies the
+   model. `block_findings` means the repair budget is exhausted.
+   Use the reviewer, file and line, referent, description, and fix direction
+   carried by each finding:
    1. **Round 1** — one `Agent` implementer, `model: sonnet`, in the feature's
       worktree, scoped to those findings (file:line, referent, what, fix
       direction), with the same contract as a run implementer: fix only what
@@ -330,35 +357,44 @@ Then, for the feature at hand:
       review** (the same `sdd_auto_outcome.py run` line): review is report-only
       and the fix must be seen by the panel; `mark-recertified` handles a
       change already at `PR_OPEN`.
-   2. **Round 2** — on `FAILED` again: implementer on `model: opus`, given the
+   2. **Round 2** — after another complete panel reports actionable findings:
+      implementer on `model: opus`, given the
       new findings **and the round-1 implementer's report**; commit
       `… — round 2`; re-run review.
-   3. **Still `FAILED`** — stop climbing. Read what persists: the same finding
+   3. **Findings remain after two repairs** — stop climbing. Read what persists: the same finding
       with the implementer stating it is wrong is a reviewer/implementer
       disagreement; new findings each round in the same area is a rule too
       vague to converge on. Either way it is a `decision` for the human with
       **both** positions written (`block … --type decision`), and the feature
       is BLOCKED. Two rounds is the cap; a third round of edits would only
       cost.
-   Every round runs in the same session budget: if a round returns `ERROR` or
-   `DENIED`, the headless-recipe table applies before the ladder continues.
+   Before each repair, check for `panel_diagnostic` again. The operational path
+   applies immediately on an incomplete or mixed panel and preserves the
+   remaining repair budget. For `ERROR` or `DENIED`, apply the recipe table.
 
    The sub-session marks its own usage and exports to the same per-repository
    sink, so metrics stay attributed (`${CLAUDE_PLUGIN_ROOT}/references/metrics.md`).
 
    **Fallback, stated in the report**: on `AUTO_OUTCOME: UNAVAILABLE` (no
-   `claude` on PATH, or it could not start), do the review inline right
-   here — a degraded, expensive review beats an abandoned feature. Never let this
-   optimisation abort a run.
+   `claude` on PATH, or it could not start), do the review inline. If the
+   phase still cannot proceed under the same conditions, use
+   `sdd_lifecycle.py block` to persist the original startup cause and the
+   exact resume command from `next_command`.
 
-   Either way the milestones are recorded with BASE explicit — auto recorded it
-   in the preconditions, so the base is **never** ambiguous and must never be
-   asked. If the sub-session did not record them (or you reviewed inline):
-
-   ```bash
-   python3 "${CLAUDE_PLUGIN_ROOT}/scripts/sdd_lifecycle.py" --root . mark-local-verified <feature>
-   python3 "${CLAUDE_PLUGIN_ROOT}/scripts/sdd_lifecycle.py" --root . mark-ready <feature> --base <BASE>
-   ```
+   For `recovery` from the launcher, run its exact `recover-review` command
+   and pass `--base <BASE>`. The command carries `--binding-digest`, the
+   launcher's digest of the attempt binding: the binding file alone is never
+   authority. It rechecks the verified receipt and HEAD before
+   calling `record-review`, or `mark-recertified` for `PR_OPEN`, and validates
+   the suffix. An inline review records the milestones with BASE explicit:
+   `sdd_lifecycle.py --root . mark-local-verified <feature>`, then
+   `sdd_lifecycle.py --root . mark-ready <feature> --base <BASE>` (or
+   `record-review <feature> --base <BASE>`); the base is never asked.
+   Pending metrics written before a `PR_OPEN` recertification are
+   held out of the tree during it, restored on every exit and committed after
+   it by `record-review --metrics-only`. An inline review follows the same lifecycle commands in the
+   review skill. On a refusal, preserve the reason and follow the relevant
+   review or recertification path before advancing.
 
    The change's single `STATE.md` then holds `READY_FOR_PR` with BASE, head
    branch, repository, and reviewed implementation SHA. Commit:

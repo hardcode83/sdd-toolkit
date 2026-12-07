@@ -88,6 +88,52 @@ class ReviewerResultTests(unittest.TestCase):
                 result = self.rp.synthesize_unavailable_result(self.item, reason)
                 self.assertFalse(self.rp.evaluate_panel_gate([self.item], [result]).passed)
 
+    def test_sanitized_fc9dd688_and_c6004c66_preserve_gate_and_findings(self):
+        identities = [*self.rp.MANDATORY_CORE, "sdd-review-project", "sdd-review-documentation"]
+
+        def row(identity, verdict, *, unavailable=False):
+            findings = []
+            if unavailable:
+                findings = [{"reason": "invocation was not collected"}]
+            elif verdict == "FAIL":
+                findings = [{"location": "src/a.py:3", "referent": "R1",
+                             "what": "requirement is unmet", "severity": "medium"}]
+            return {"reviewer_id": identity, "verdict": verdict, "findings": findings,
+                    "status": "unavailable" if unavailable else "complete",
+                    "collection_status": "unavailable" if unavailable else "collected"}
+
+        replays = {
+            "fc9dd688": ([row(identity, "PASS") for identity in identities[:3]]
+                         + [row(identity, "FAIL", unavailable=True) for identity in identities[3:]]),
+            "c6004c66": ([row(identity, "FAIL") for identity in identities[:4]]
+                         + [row(identities[-1], "FAIL", unavailable=True)]),
+        }
+        for receipt_id, rows in replays.items():
+            with self.subTest(receipt=receipt_id):
+                channels = self.rp.panel_channels(rows, "FAIL")
+                operational = [row["reviewer_id"] for row in rows if row["status"] == "unavailable"]
+                semantic = [row["reviewer_id"] for row in rows
+                            if row["status"] == "complete" and row["verdict"] == "FAIL"]
+                self.assertEqual("panel_incomplete", channels["panel_diagnostic"]["class"])
+                self.assertEqual(operational, [slot["reviewer_id"] for slot in channels["panel_diagnostic"]["slots"]])
+                self.assertTrue(all(slot["reason"] == "invocation was not collected"
+                                    for slot in channels["panel_diagnostic"]["slots"]))
+                self.assertEqual(semantic, [finding["reviewer"] for finding in channels["findings"]])
+                self.assertTrue(all(finding["referent"] == "R1" for finding in channels["findings"]))
+
+    def test_gate_output_keeps_operational_diagnostics_out_of_findings(self):
+        scope = {"feature": "x", "scope_id": "review:x", "files": ["src/a.py"]}
+        plan = self.rp.build_reviewer_plan(ROOT, "review", scope)
+        results = [
+            self.rp.synthesize_unavailable_result(item, "timeout") if item.reviewer_id == "sdd-qa"
+            else self.rp.ReviewerResult(item.reviewer_id, item.scope_id, "PASS", [], ["src/a.py"], lens=item.lens)
+            for item in plan if item.required
+        ]
+        output = self.rp.evaluate_panel_gate(plan, results).to_dict()
+        self.assertEqual("FAIL", output["gate"])
+        self.assertEqual([], output["findings"])
+        self.assertEqual([{"reviewer_id": "sdd-qa", "reason": "timeout"}], output["panel_diagnostic"]["slots"])
+
 
 class UiUxLensGateTests(unittest.TestCase):
     """Task 5.2: a lens present in the plan cannot be laundered into a PASS.

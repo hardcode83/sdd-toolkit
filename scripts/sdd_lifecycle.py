@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -639,30 +641,111 @@ def ensure_local_gates(change: Path, *, strict: bool = False) -> None:
 PANEL_RECEIPT_PHASES = {"review", "auto"}
 
 
-def panel_receipt_path(root: Path, feature: str, runner: Runner = subprocess.run) -> Path:
+def panel_receipt_path(
+    root: Path, feature: str, runner: Runner = subprocess.run, *, section: int | None = None,
+) -> Path:
     """`<git common dir>/sdd/receipts/<feature>.json` — machine-local, shared by
     every worktree, invisible to `git status` (the same home as the session
     registry). `reviewer_panel.py` writes it; the lifecycle reads it."""
+    validate_feature_slug(feature)
+    if section is not None and (type(section) is not int or section <= 0):
+        raise LifecycleError("Panel section must be a positive integer.")
     common = run_command(["git", "rev-parse", "--git-common-dir"], root, runner).stdout.strip()
-    return (root / common).resolve() / "sdd" / "receipts" / f"{feature}.json"
+    name = f"{feature}.json" if section is None else f"{feature}-run-{section}.json"
+    return (root / common).resolve() / "sdd" / "receipts" / name
 
 
-def panel_receipt(root: Path, feature: str, runner: Runner = subprocess.run) -> dict | None:
-    """The feature-scale panel verdict `reviewer_panel.py` left for this change."""
+@contextmanager
+def review_lock(root: Path, feature: str, runner: Runner = subprocess.run):
+    """Serialize review milestones and publication of receipts for one feature."""
     try:
-        path = panel_receipt_path(root, feature, runner)
+        import fcntl
+    except ImportError as error:
+        raise LifecycleError("Review writes require filesystem locking on this platform.") from error
+    path = panel_receipt_path(root, feature, runner).with_suffix(".lock")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = path.open("a")
+    except OSError as error:
+        raise LifecycleError(f"Cannot open the review lock for {feature}: {error}") from error
+    with handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        except OSError as error:
+            raise LifecycleError(f"Cannot acquire the review lock for {feature}: {error}") from error
+        yield
+
+
+def panel_receipt(
+    root: Path, feature: str, runner: Runner = subprocess.run, *, section: int | None = None,
+) -> dict | None:
+    """The panel verdict `reviewer_panel.py` left for this change or section."""
+    try:
+        path = panel_receipt_path(root, feature, runner, section=section)
     except LifecycleError:
         return None
     if not path.is_file():
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
 
 
-def ensure_panel_receipt(change: Path, root: Path, runner: Runner = subprocess.run) -> dict:
+def launcher_binding(root: Path, attempt: str, digest: str | None = None) -> dict | None:
+    """The delegated attempt's binding, verified against the launcher's digest.
+
+    The digest comes from the launcher: argv for `recover-review`, the
+    environment inside the delegated session. The binding file itself is never
+    authority: the delegated process can rewrite it.
+    """
+    from reviewer_panel import ATTEMPT_DIGEST_ENV, attempt_binding
+
+    return attempt_binding(root, attempt, digest=digest or os.environ.get(ATTEMPT_DIGEST_ENV))
+
+
+def recomputed_scope_matches(change: Path, root: Path, receipt: dict, binding: dict) -> bool:
+    """Outside the launcher channel, the bound scope must equal what git yields.
+
+    The base branch and the PR_OPEN anchor come from the lifecycle state (and
+    `origin/HEAD` when published), never from the binding. An empty or narrowed
+    scope, an unresolvable base or a base that is the attempt's own branch fails closed.
+    """
+    from reviewer_panel import expected_scope
+
+    state = read_state(change) or {}
+    try:
+        base_branch = default_base(root, state)
+    except (LifecycleError, OSError, ValueError):
+        return False
+    published = git_text(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], root) or ""
+    if published.startswith("origin/") and published[len("origin/"):] != base_branch:
+        return False
+    if (not isinstance(base_branch, str) or not base_branch or base_branch != binding.get("base_branch")
+            or base_branch == binding.get("branch")):
+        return False
+    # Both candidates come from git and the lifecycle state, never from the binding:
+    # the plain merge-base with the base branch, or (after PR_OPEN) the recorded anchor.
+    anchors = [None]
+    if state.get("state") == "PR_OPEN" and state.get("implementation_sha"):
+        anchors.append(state["implementation_sha"])
+    for anchor in anchors:
+        scope = expected_scope(root, change.name, binding["scope_id"], receipt["sha"], base_branch, anchor)
+        if scope and scope["files"] and binding.get("scope") == scope and receipt.get("scope") == scope:
+            return True
+    return False
+
+
+# The binding `recover_review` verified against the launcher's digest. While it
+# runs, the lifecycle calls it makes (`record_review`, `mark_recertified`) reach
+# `ensure_panel_receipt` through the launcher channel, not the delegate-writable one.
+_LAUNCHER_BINDING: dict | None = None
+
+
+def ensure_panel_receipt(
+    change: Path, root: Path, runner: Runner = subprocess.run, *, binding: dict | None = None,
+) -> dict:
     """Certification needs the panel's verdict on disk, at this very commit.
 
     Measured (ADR 0007): eight feature-scale panels passed for one change and
@@ -676,6 +759,9 @@ def ensure_panel_receipt(change: Path, root: Path, runner: Runner = subprocess.r
             "`reviewer_panel.py --phase review` (it writes the receipt) before certifying; "
             "a verdict that is not on disk did not happen."
         )
+    attempt = os.environ.get("SDD_AUTO_ATTEMPT")
+    if attempt and receipt.get("attempt") != attempt:
+        raise LifecycleError("The panel receipt belongs to a different attempt.")
     if receipt.get("phase") not in PANEL_RECEIPT_PHASES:
         raise LifecycleError(
             f"The panel receipt is from phase {receipt.get('phase')!r}; certification needs a "
@@ -688,18 +774,203 @@ def ensure_panel_receipt(change: Path, root: Path, runner: Runner = subprocess.r
             + (f" ({errors})" if errors else "")
             + ". Fix the findings and re-run the panel; the gate is what certifies."
         )
+    if "attempt" in receipt:
+        from reviewer_panel import ATTEMPT_DIGEST_ENV, attempt_binding, verified_attempt_panel
+
+        # The transcripts root comes from the launcher, never from the
+        # delegated process (design decision 1/3). Inside the attempt the
+        # launcher's digest (its env) verifies the binding, whose `projects`
+        # is what the launcher computed: that is the root, and the delegated
+        # process's own CLAUDE_CONFIG_DIR is ignored. Outside a launcher
+        # channel (ship, receipt) the binding file and the receipt are both
+        # writable by a delegated process, so their agreement proves nothing:
+        # the root is pinned to this (non-delegated) process's runtime record
+        # and the binding's own `projects` is ignored.
+        projects = None
+        if binding is None:
+            if attempt:
+                binding = attempt_binding(root, attempt, digest=os.environ.get(ATTEMPT_DIGEST_ENV))
+            elif _LAUNCHER_BINDING is not None and _LAUNCHER_BINDING.get("feature") == change.name:
+                binding = _LAUNCHER_BINDING
+            else:
+                import panel_collect
+
+                projects = panel_collect.projects_dir()
+                binding = attempt_binding(root, receipt["attempt"], digest=receipt.get("binding_digest"))
+                # Digest agreement between two delegate-writable files is not
+                # provenance (decision A): the scope is recomputed from git.
+                if binding is not None and not recomputed_scope_matches(change, root, receipt, binding):
+                    raise LifecycleError(
+                        "The delegated panel's scope cannot be recomputed from a verifiable git base; "
+                        "refusing to certify on the binding file alone."
+                    )
+        if (binding is None or binding["phase"] not in PANEL_RECEIPT_PHASES or binding["section"] is not None
+                or binding["feature"] != change.name):
+            raise LifecycleError("No matching launcher binding for the delegated panel.")
+        panel = verified_attempt_panel(
+            receipt, root, feature=change.name, phase=binding["phase"], scope_id=binding["scope_id"],
+            section=None, attempt=receipt["attempt"], sha=binding["base"], binding=binding,
+            projects=projects,
+        )
+        if panel is None or not panel.passed:
+            raise LifecycleError("The delegated panel's PASS evidence is incomplete or invalid.")
     head = run_command(["git", "rev-parse", "HEAD"], root, runner).stdout.strip()
+    if "attempt" in receipt and head != receipt["sha"]:
+        state = read_state(change) or {}
+        if (not attempt and state.get("state") in {"PR_OPEN", "MERGED"}
+                and state.get("implementation_sha") == receipt["sha"]):
+            validate_ship_suffix(root, change.name, runner, allow_pending_metrics=True)
+        elif not verified_review_transition(root, change.name, receipt["sha"], state, runner):
+            raise LifecycleError("The delegated receipt does not describe HEAD or its verified review suffix.")
     if not receipt_covers(root, receipt, head, runner):
         raise LifecycleError(
             f"The panel receipt certifies {str(receipt.get('sha'))[:12]} but HEAD is "
-            f"{head[:12]} and code changed in between. Re-run the panel on HEAD "
-            "(`reviewer_panel.py --phase review --carry` reuses the PASS verdicts when only "
-            "documents changed)."
+            f"{head[:12]} and code changed in between. Re-run the panel on HEAD"
+            + ("." if "attempt" in receipt else
+               " (`reviewer_panel.py --phase review --carry` reuses the PASS verdicts when only "
+               "documents changed).")
         )
     return receipt
 
 
 NON_CODE_PATH_RE = re.compile(r"^(sdd/|docs/)|\.(md|txt|svg|png|jpg|jpeg|gif)$", re.IGNORECASE)
+
+
+def verified_review_transition(
+    root: Path, feature: str, previous_head: str, state: dict[str, str], runner: Runner = subprocess.run,
+) -> bool:
+    """Check that the reviewed HEAD is followed only by the expected review commits."""
+    try:
+        suffix = validate_ship_suffix(root, feature, runner, allow_pending_metrics=True)
+        if previous_head != state.get("implementation_sha") and previous_head not in suffix:
+            return False
+        head = git_text(["rev-parse", "HEAD"], root, runner)
+        if head == previous_head:
+            return False
+        start = suffix.index(previous_head) + 1 if previous_head in suffix else 0
+        transitions = [
+            classify_lifecycle_commit(root, commit, feature, runner)[1]
+            for commit in suffix[start:] if not is_metrics_commit(root, commit, feature, runner)
+        ]
+        return (state.get("state"), transitions) in (
+            ("LOCAL_VERIFIED", ["ACTIVE->LOCAL_VERIFIED"]),
+            ("READY_FOR_PR", ["ACTIVE->LOCAL_VERIFIED", "LOCAL_VERIFIED->READY_FOR_PR"]),
+            ("READY_FOR_PR", ["LOCAL_VERIFIED->READY_FOR_PR"]),
+            ("READY_FOR_PR", []),
+            ("PR_OPEN", ["PR_OPEN->PR_OPEN"]),
+            ("PR_OPEN", []),
+        )
+    except LifecycleError:
+        return False
+
+
+@contextmanager
+def metrics_set_aside(root: Path, feature: str, runner: Runner = subprocess.run):
+    """Hold this feature's pending metrics out of the tree, and restore them on every exit.
+
+    Recertification demands a clean tree; a review's metrics written before it
+    are committed afterwards by `record-review --metrics-only`.
+    """
+    dirty = {path for _, path in status_paths(root, runner)} & metrics_paths(feature)
+    saved: dict[str, bytes | None] = {}
+    try:
+        for path in sorted(dirty):
+            location = root / path
+            saved[path] = location.read_bytes() if location.is_file() else None
+            if try_command(["git", "cat-file", "-e", f"HEAD:{path}"], root, runner):
+                run_command(["git", "restore", "--staged", "--worktree", "--source=HEAD", "--", path], root, runner)
+            else:
+                try_command(["git", "rm", "--cached", "-q", "--", path], root, runner)
+                location.unlink(missing_ok=True)
+        yield sorted(dirty)
+    finally:
+        for path, content in saved.items():
+            location = root / path
+            if content is None:
+                location.unlink(missing_ok=True)
+            else:
+                location.parent.mkdir(parents=True, exist_ok=True)
+                location.write_bytes(content)
+
+
+def recover_review(
+    root: Path, feature: str, *, receipt_id: str, head: str, branch: str, attempt: str,
+    phase: str, scope_id: str, reviewed_sha: str, binding_digest: str, base_branch: str | None = None,
+    runner: Runner = subprocess.run,
+) -> str:
+    """Complete a delegated PASS through the canonical review lifecycle."""
+    global _LAUNCHER_BINDING
+    try:
+        return _recover_review(root, feature, receipt_id=receipt_id, head=head, branch=branch,
+                               attempt=attempt, phase=phase, scope_id=scope_id, reviewed_sha=reviewed_sha,
+                               binding_digest=binding_digest, base_branch=base_branch, runner=runner)
+    finally:
+        _LAUNCHER_BINDING = None
+
+
+def _recover_review(
+    root: Path, feature: str, *, receipt_id: str, head: str, branch: str, attempt: str,
+    phase: str, scope_id: str, reviewed_sha: str, binding_digest: str, base_branch: str | None = None,
+    runner: Runner = subprocess.run,
+) -> str:
+    """Complete a delegated PASS through the canonical review lifecycle."""
+    with review_lock(root, feature, runner):
+        change = active_change(root, feature)
+        state = read_state(change) or {}
+        current = state.get("state")
+        binding = launcher_binding(root, attempt, binding_digest)
+        if binding is None or binding_digest is None:
+            raise LifecycleError("The launcher's binding for the delegated review does not verify.")
+        global _LAUNCHER_BINDING
+        _LAUNCHER_BINDING = binding
+        receipt = ensure_panel_receipt(change, root, runner, binding=binding)
+        if (receipt.get("id"), receipt.get("attempt"), receipt.get("scope_id"),
+                receipt.get("phase"), receipt.get("sha")) != (receipt_id, attempt, scope_id, phase, reviewed_sha):
+            raise LifecycleError("The delegated review receipt changed before recovery.")
+        if head != reviewed_sha and not verified_review_transition(root, feature, reviewed_sha, state, runner):
+            raise LifecycleError("The delegated review's committed suffix does not validate.")
+        if current in {"LOCAL_VERIFIED", "READY_FOR_PR"}:
+            validate_ship_suffix(root, feature, runner, allow_pending_metrics=True)
+        if any(path not in metrics_paths(feature) for _, path in status_paths(root, runner)):
+            raise LifecycleError("Only this review's pending metrics may be dirty during recovery.")
+        expected_head = head
+        recovery_paths = metrics_paths(feature) | {f"sdd/changes/{feature}/STATE.md"}
+
+        def verify_binding():
+            if (panel_receipt(root, feature, runner) != receipt
+                    or git_text(["rev-parse", "HEAD"], root, runner) != expected_head
+                    or git_text(["symbolic-ref", "--short", "HEAD"], root, runner) != branch):
+                raise LifecycleError("The delegated review receipt, branch or HEAD changed during recovery.")
+
+        def bound_runner(command, **kwargs):
+            nonlocal expected_head
+            is_commit = command[:2] == ["git", "commit"]
+            if is_commit:
+                verify_binding()
+                if any(path not in recovery_paths for _, path in status_paths(root, runner)):
+                    raise LifecycleError("The delegated review worktree changed during recovery.")
+            completed = runner(command, **kwargs)
+            if is_commit and completed.returncode == 0:
+                child = git_text(["rev-parse", "HEAD"], root, runner)
+                if child and git_text(["rev-parse", f"{child}^"], root, runner) == expected_head:
+                    expected_head = child
+                verify_binding()
+            return completed
+
+        verify_binding()
+        if base_branch and base_branch != binding["base_branch"]:
+            raise LifecycleError("The recovery base differs from the launched review.")
+        if current == "PR_OPEN" and (head == reviewed_sha and state.get("implementation_sha") != head):
+            with metrics_set_aside(root, feature, runner):
+                mark_recertified(root, feature, bound_runner)
+        if current in {"ACTIVE", "LOCAL_VERIFIED", "READY_FOR_PR", "PR_OPEN"}:
+            result = record_review(root, feature, binding["base_branch"], bound_runner,
+                                   metrics_only=current == "PR_OPEN")
+        else:
+            raise LifecycleError(f"Cannot recover a delegated review from lifecycle state {current!r}.")
+        validate_ship_suffix(root, feature, runner)
+        verify_binding()
+        return result
 
 
 def receipt_covers(root: Path, receipt: dict, head: str, runner: Runner = subprocess.run) -> bool:
@@ -910,11 +1181,17 @@ def block_change(
             "PR and are acknowledged by deleting them; `/sdd:archive` refuses to "
             "close while any entry remains.\n"
         )
-    entry = [f"\n## {title.strip()}\n", f"- **phase**: {phase}", f"- **type**: {kind}"]
+    # Every value is data on one line: a newline in a caller's text (a collected
+    # reviewer cause, say) would otherwise start a heading or a second field.
+    title, why, resume = (" ".join(value.split()) for value in (title, why, resume))
+    entry = [f"\n## {title}\n", f"- **phase**: {phase}", f"- **type**: {kind}"]
+    attempt = os.environ.get("SDD_AUTO_ATTEMPT") or os.environ.get("SDD_AUTO_FEATURE_ATTEMPT")
+    if attempt and re.fullmatch(r"[a-f0-9]{32}", attempt):
+        entry.append(f"- **attempt**: {attempt}")
     if tasks:
         entry.append(f"- **tasks**: {', '.join(tasks)}")
-    entry.append(f"- **what & why**: {why.strip()}")
-    entry.append(f"- **exact resume command**: {resume.strip()}")
+    entry.append(f"- **what & why**: {why}")
+    entry.append(f"- **exact resume command**: {resume}")
     path.write_text(existing.rstrip("\n") + "\n" + "\n".join(entry) + "\n", encoding="utf-8")
     return f"BLOCKED entry ({kind}) appended to {path.relative_to(root)}."
 
@@ -1304,6 +1581,8 @@ def validate_ship_suffix(
     root: Path,
     feature: str,
     runner: Runner = subprocess.run,
+    *,
+    allow_pending_metrics: bool = False,
 ) -> list[str]:
     """Validate every commit after implementation_sha before ship pushes.
 
@@ -1332,7 +1611,8 @@ def validate_ship_suffix(
         ["git", "merge-base", "--is-ancestor", implementation_sha, head], root, runner
     ):
         raise LifecycleError("implementation_sha must be an ancestor of HEAD before ship.")
-    if status_paths(root, runner):
+    permitted = metrics_paths(feature) if allow_pending_metrics else set()
+    if any(path not in permitted for _, path in status_paths(root, runner)):
         raise LifecycleError("Worktree must be clean before ship.")
     commits = run_command(
         ["git", "rev-list", "--reverse", "--first-parent", f"{implementation_sha}..{head}"],
@@ -2046,6 +2326,12 @@ def mark_ready(
 ) -> str:
     change = active_change(root, feature)
     ensure_local_gates(change)
+    attempt = os.environ.get("SDD_AUTO_ATTEMPT")
+    if attempt:
+        binding = launcher_binding(root, attempt)
+        if binding is None or binding["base_branch"] != base_branch:
+            raise LifecycleError("The target base differs from the launched review.")
+        ensure_panel_receipt(change, root, runner)
     data = read_state(change)
     if not data or data.get("local_review") != "APPROVED":
         raise LifecycleError(
@@ -2201,6 +2487,8 @@ def _commit_review_metrics(
     root: Path,
     feature: str,
     runner: Runner = subprocess.run,
+    *,
+    state: str = "READY_FOR_PR",
 ) -> str:
     """Commit any dirty metrics ledger rows for this feature as a metrics commit.
 
@@ -2226,7 +2514,7 @@ def _commit_review_metrics(
         if status.strip():
             dirty.append(path)
     if not dirty:
-        return "READY_FOR_PR recorded (no pending metrics to commit)."
+        return f"{state} recorded (no pending metrics to commit)."
     subject = REVIEW_METRICS_SUBJECT.format(feature=feature)
     # Stage ONLY the dirty metrics paths (a non-metrics dirty file would be
     # inherited as a typo — ``--only`` plus an explicit pathspec refuses it).
@@ -2265,6 +2553,8 @@ def record_review(
     feature: str,
     base_branch: str,
     runner: Runner = subprocess.run,
+    *,
+    metrics_only: bool = False,
 ) -> str:
     """End-to-end review milestone: certify + advance lifecycle + commit metrics.
 
@@ -2304,6 +2594,17 @@ def record_review(
     if not data:
         raise LifecycleError(f"'{feature}' has no STATE.md; run /sdd:new first.")
     state = data.get("state")
+    attempt = os.environ.get("SDD_AUTO_ATTEMPT")
+    if attempt:
+        binding = launcher_binding(root, attempt)
+        if binding is None or binding["base_branch"] != base_branch:
+            raise LifecycleError("The target base differs from the launched review.")
+    if metrics_only:
+        if state != "PR_OPEN":
+            raise LifecycleError("The metrics-only option requires a recertified PR_OPEN change.")
+        ensure_panel_receipt(change, root, runner)
+        validate_ship_suffix(root, feature, runner, allow_pending_metrics=True)
+        return _commit_review_metrics(root, feature, runner, state=state)
     if state in {"PR_OPEN", "MERGED", "ARCHIVED", "CANCELLED"}:
         raise LifecycleError(
             f"record-review applies to changes that have not been published "
@@ -2317,6 +2618,8 @@ def record_review(
                 "lifecycle is inconsistent. Re-run /sdd:review <feature> from "
                 "the beginning."
             )
+        if os.environ.get("SDD_AUTO_ATTEMPT"):
+            ensure_panel_receipt(change, root, runner)
         # Idempotent re-entry: the lifecycle commits are already in place.
         return _commit_review_metrics(root, feature, runner)
     if state not in {"ACTIVE", "LOCAL_VERIFIED"}:
@@ -3090,8 +3393,24 @@ def build_parser() -> argparse.ArgumentParser:
         "record-review",
         help="review milestone: certify + advance lifecycle + commit pending metrics atomically",
     )
+    record_review_cmd.add_argument("--metrics-only", action="store_true",
+                                      help="commit pending metrics from a recertified PR_OPEN change")
     record_review_cmd.add_argument("feature")
     record_review_cmd.add_argument("--base", required=True)
+    recover = subparsers.add_parser(
+        "recover-review", help="complete a delegated review using its exact receipt and HEAD",
+    )
+    recover.add_argument("feature")
+    recover.add_argument("--receipt-id", required=True)
+    recover.add_argument("--head", required=True)
+    recover.add_argument("--branch", required=True)
+    recover.add_argument("--attempt", required=True)
+    recover.add_argument("--phase", choices=sorted(PANEL_RECEIPT_PHASES), required=True)
+    recover.add_argument("--scope-id", required=True)
+    recover.add_argument("--reviewed-sha", required=True)
+    recover.add_argument("--binding-digest", required=True,
+                         help="digest of the launcher's attempt binding (the file alone is not authority)")
+    recover.add_argument("--base")
     repair_suffix = subparsers.add_parser(
         "repair-review-suffix",
         help=(
@@ -3184,17 +3503,28 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "start":
             message = start_change(root, args.feature)
         elif args.command == "mark-local-verified":
-            message = mark_local_verified(root, args.feature)
+            with review_lock(root, args.feature):
+                message = mark_local_verified(root, args.feature)
         elif args.command == "mark-ready":
-            message = mark_ready(root, args.feature, args.base)
+            with review_lock(root, args.feature):
+                message = mark_ready(root, args.feature, args.base)
         elif args.command == "record-review":
-            message = record_review(root, args.feature, args.base)
+            with review_lock(root, args.feature):
+                message = record_review(root, args.feature, args.base, metrics_only=args.metrics_only)
+        elif args.command == "recover-review":
+            message = recover_review(root, args.feature, receipt_id=args.receipt_id,
+                                     head=args.head, branch=args.branch, attempt=args.attempt, phase=args.phase,
+                                     scope_id=args.scope_id, reviewed_sha=args.reviewed_sha,
+                                     binding_digest=args.binding_digest, base_branch=args.base)
         elif args.command == "repair-review-suffix":
-            message = repair_review_suffix(root, args.feature)
+            with review_lock(root, args.feature):
+                message = repair_review_suffix(root, args.feature)
         elif args.command == "mark-recertified":
-            message = mark_recertified(root, args.feature)
+            with review_lock(root, args.feature):
+                message = mark_recertified(root, args.feature)
         elif args.command == "record-pr":
-            message = record_pr(root, args.feature, args.url)
+            with review_lock(root, args.feature):
+                message = record_pr(root, args.feature, args.url)
         elif args.command == "block":
             message = block_change(
                 root,
@@ -3214,8 +3544,10 @@ def main(argv: list[str] | None = None) -> int:
             change = active_change(root, args.feature)
             data = panel_receipt(root, args.feature) or {}
             head = run_command(["git", "rev-parse", "HEAD"], root).stdout.strip()
-            certifies = bool(data) and data.get("gate") == "PASS" \
-                and data.get("phase") in PANEL_RECEIPT_PHASES and receipt_covers(root, data, head)
+            try:
+                certifies = bool(data) and ensure_panel_receipt(change, root) == data
+            except LifecycleError:
+                certifies = False
             summary = {
                 "feature": args.feature, "present": bool(data), "phase": data.get("phase"),
                 "gate": data.get("gate"), "sha": data.get("sha"), "head": head, "at": data.get("at"),

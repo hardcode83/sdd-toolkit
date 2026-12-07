@@ -136,20 +136,40 @@ reason. Then:
 3. **Synthesize**: merge the three reports, dedupe, and drop any finding without a referent (R#, D#, or quoted steering rule). Present per requirement: **met / partially met / unmet** with `file:line` of implementation and test (from the QA report), then the surviving findings most severe first, then scope creep.
 4. Route the selected logical plan through the shared reviewer-panel boundary with **one static command**, exactly as `/sdd:run` step 3 does: `--plan` first, then `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/reviewer_panel.py --root . --phase review --feature <feature> --scope '<scope>' --collect --invocations '{"<planned reviewer id>":"<agentId its Agent call printed>", …}' --wait 540` (with `--worktree <path>` when the feature lives elsewhere; the Bash call with a 600000 ms timeout). The literal path, no `G=…;` variable. The gate reads Claude Code's record of each `Agent` call — the launched agent type is the trusted identity (what `planned_reviewer_id` means in the legacy shape: never a `reviewer_id` read out of the reviewer's JSON), the reviewer's delivered JSON is the verdict — so **you never write a verdict**: no `"verdict"` JSON in any command, no heredoc or file under `/tmp`, no reading a reviewer's transcript or `tool-results` to rebuild its answer (auto mode refuses all of these as `[CI Bypass]`/`[Self-Approval]`, ADR 0009; `--results` is a legacy path for harnesses that hand the gate the JSON themselves). Every reviewer prompt carries the exact `scope_id` (the gate checks it) and ends with the JSON output contract. A reviewer the harness backgrounded ("running in background") is not a reason to end the turn: `--wait` blocks until its report lands. An unavailable, malformed, incomplete, identity-mismatched, or out-of-scope result is an explicit non-passing result; never turn a degraded panel into certification by inline substitution.
 
+   Use `scope_id: "review:<feature>"` for the whole-feature panel and preserve
+   the same scope through planning, collection and an operational retry. When
+   the headless launcher binds an attempt, `--plan` returns the exact Git
+   range, files and referents in `scope`. Copy the returned `prompt_scope`
+   line verbatim into each Agent prompt and use the returned `scope` object
+   for `--collect`.
+
    **The gate writes the receipt.** On every evaluation `reviewer_panel.py` persists the verdict per reviewer, the gate and the HEAD it judged, in `<git common dir>/sdd/receipts/<feature>.json` — machine-local, shared by every worktree, invisible to `git status`. `sdd_lifecycle.py receipt <feature>` prints it and says whether it certifies HEAD. Two things follow (ADR 0007):
    - **A reviewer cut by its turn limit is relaunched alone.** Its partial result is a non-PASS for the gate, but the panel does not start over: relaunch **that reviewer** — a new `Agent` call, not a `SendMessage` resume, which hands back twice and is refused as ambiguous — with the same prompt plus "resume from what you already established", and re-run the gate with its new `agentId`. Measured: 15 of 24 turn-limit cuts were `sdd-qa` running full suites at feature scale, and every cut used to relaunch all seven.
-   - **A re-review after fixes relaunches only what did not PASS.** Read the receipt: reviewers with `verdict: PASS` at its `sha` stay; relaunch the others scoped to `<receipt sha>..HEAD`, and run the gate with `--carry`, which reuses the recorded PASS verdicts **only** when the diff since the receipt touches no code (`sdd/`, `docs/`, markdown, images). Code changed → `--carry` refuses and names the paths: every reviewer runs again, because a PASS on other code is not a PASS on this one.
-4b. **When the verdict is FAIL, the fixes are not part of this phase — and they are
-   not free either.** Review is report-only (see below), so fixing means leaving
-   review and coming back. **Under `/sdd:auto`** the calling session is who comes
-   back: fill the outcome object's `findings` (reviewer, severity, `file:line`,
-   referent, what, fix direction — one item per surviving finding, nothing in
-   prose that is not there) and end with `outcome: FAILED`; auto runs the fix
-   ladder of its step 6 and re-invokes this skill. Two rules make that
-   terminate, mirroring the fix loop `/sdd:run` already caps per section:
-   - **Re-review what you fixed.** A finding closed without a reviewer seeing the
-     fix is an unreviewed change wearing an approved verdict. Re-run only the
-     reviewer(s) whose findings you touched, scoped to the fix.
+   - **A re-review after fixes relaunches only what did not PASS.** Read the receipt: reviewers with `verdict: PASS` at its `sha` stay; relaunch the others scoped to `<receipt sha>..HEAD`, and run the gate with `--carry`, which reuses the recorded PASS verdicts **only** when the diff since the receipt touches no code (`sdd/`, `docs/`, markdown, images). Code changed → `--carry` refuses and names the paths: every reviewer runs again, because a PASS on other code is not a PASS on this one. This applies to interactive reviews. The receipt written by the gate also records, per PASS slot, an input identity (worktree, HEAD, whole-tree digest, scope, effective definition) and its native provenance. `--plan` records that identity and the canonical prompt of each slot before launch (print: `plan_id`, per-slot `prompt`): launch each Agent with its `prompt` verbatim and collect with `--plan-id`; `--plan --carry` then lists the slots it can reuse in `carried` and asks to launch only the rest; `--collect --carry` re-checks the same predicate before and after collecting and re-authenticates every carried PASS against Claude Code's own record of its Agent call. Any changed input, missing provenance or session, or a receipt written before this contract carries nothing and every affected slot runs again. The gate still needs every required result.
+   - **`--carry` is refused inside a delegated attempt.** Under the headless launcher the gate collects every reviewer from the runtime's records; a legacy `--carry` cannot supply reviewer evidence there.
+4b. On gate `FAIL`, read `panel_diagnostic` before `findings`.
+   `panel_incomplete` names affected reviewers and their collection causes.
+   Preserve any complete findings alongside it. Collect the pending slots
+   first. Keep complete Agent IDs only if they resolve in the same native
+   collection. If that collection has ended, carry pending-slot causes and
+   actionable findings into a fresh panel. If the same operational cause
+   persists after a comparable retry,
+   run `sdd_lifecycle.py --root <path> block <feature> --phase review --type
+   decision --title "Panel collection incomplete" --why "<slot causes>"
+   --resume "/sdd:review <feature>"` and stop with `BLOCKED`. Include both
+   channels and the exact resume command in the outcome when present.
+   A failed or mixed panel starts zero implementers and records zero review
+   milestones. Under auto, when yielding an operational failure for recovery,
+   return `outcome: FAILED` with the gate's `panel_diagnostic` and any valid
+   `findings`.
+
+   When collection is complete and the gate reports actionable findings,
+   fill the outcome object's `findings` (reviewer, severity, file and line,
+   referent, description and fix direction) and return `outcome: FAILED`.
+   Review is report-only: auto runs the fix
+   ladder (the Sonnet and Opus repairs) and re-invokes review to verify the changes:
+   - **Re-review what you fixed.** Start a fresh panel on the updated revision
+     and include each open finding and its fix in the scope.
    - **Two fix rounds, then stop and hand it to the user.** If a third round would
      be needed, say so and present what is open instead of iterating. Findings that
      keep reappearing in the same place are usually a structural problem — the same
@@ -271,8 +291,11 @@ reason. Then:
    `READY_FOR_PR` in deadlock — `validate-ship` rejected the bundle, no
    canonical recovery existed, and the historic fix was `git reset --soft
    HEAD~1`, which the ship skill now refuses). `record-review` is idempotent:
-   re-running on a branch that already reached `READY_FOR_PR` only emits a
-   new metrics commit if the metrics files are dirty.
+   re-running on a branch that already reached `READY_FOR_PR` or finished
+   recertifying `PR_OPEN` only emits a metrics commit if the metrics files
+   are dirty. For a recertified `PR_OPEN` change, append `--metrics-only`.
+   The receipt and recertification suffix must validate before the metrics
+   commit.
 
    **Recovery from a stale bundle.** If the suffix is already in the
    bad-bundle shape (a single commit touching `STATE.md` plus the metrics

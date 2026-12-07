@@ -22,7 +22,9 @@
 ## N. Verification
 
 <!-- Use the commands recorded in the consumer project's project.md; this
-     template does not prescribe a language, framework, or test runner. -->
+     template does not prescribe a language, framework, or test runner.
+     One command in backticks per automated task: the run coordinator executes
+     this section once (scripts/sdd_run_verification.py); implementers do not. -->
 - [ ] N.1 Full test suite passes: `<exact command from project.md>`
 - [ ] N.2 Lint/typecheck passes: `<exact command>`
 - [ ] N.3 Manual check of the end-to-end flow: <how> <!-- manual -->
