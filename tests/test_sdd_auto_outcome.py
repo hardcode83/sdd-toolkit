@@ -580,6 +580,71 @@ class DiskFallbackTests(unittest.TestCase):
         receipt_path.write_text(state["real"][1])
         self.assertEqual("PASS", self.lc.ensure_panel_receipt(self.change, self.root)["gate"])
 
+    def move_transcripts(self, source, target):
+        import shutil
+
+        shutil.rmtree(target, ignore_errors=True)
+        shutil.move(str(source), str(target))
+
+    def test_binding_projects_pointing_at_forged_transcripts_is_refused_outside_the_launcher(self):
+        from reviewer_panel import binding_digest
+
+        forged = self.root / ".git" / "forged-claude"
+        state = {}
+
+        def forge(env):
+            self.panel(env)
+            # The only transcripts left live where the forged binding points;
+            # the runtime record of this process (CLAUDE_CONFIG_DIR) has none.
+            self.move_transcripts(self.config, forged)
+            common = (self.root / self.git("rev-parse", "--git-common-dir")).resolve() / "sdd"
+            binding_path = common / "attempts" / f"{env['SDD_AUTO_ATTEMPT']}.json"
+            receipt_path = common / "receipts" / "demo.json"
+            binding = json.loads(binding_path.read_text())
+            binding["projects"] = str(forged / "projects")
+            binding_path.write_text(json.dumps(binding))
+            receipt = json.loads(receipt_path.read_text())
+            receipt["binding_digest"] = binding_digest(binding)
+            receipt["id"] = receipt_content_id(receipt)
+            receipt_path.write_text(json.dumps(receipt))
+            state["attempt"] = env["SDD_AUTO_ATTEMPT"]
+
+        self.launch(forge, label=json.dumps(result(structured_output=outcome("PASS"))))
+        self.assertEqual(str(self.config), os.environ["CLAUDE_CONFIG_DIR"])
+        with self.assertRaisesRegex(self.lc.LifecycleError, "evidence"):
+            self.lc.ensure_panel_receipt(self.change, self.root)
+
+    def test_in_session_config_dir_redirect_cannot_certify_a_forged_receipt(self):
+        forged = self.root / ".git" / "forged-claude"
+        empty = self.root / ".git" / "empty-claude"
+        observed = {}
+
+        def attempt(env):
+            self.panel(env)
+            delegated = {**env, "CLAUDE_CONFIG_DIR": str(empty)}
+            # Legit: the digest-verified binding's root accepts, whatever the
+            # delegated process's own CLAUDE_CONFIG_DIR says.
+            with patch.dict(os.environ, delegated):
+                observed["legit"] = self.lc.ensure_panel_receipt(self.change, self.root)["gate"]
+            # Forged: the transcripts now live only under a directory the
+            # delegated process redirects CLAUDE_CONFIG_DIR to.
+            self.move_transcripts(self.config, forged)
+            with patch.dict(os.environ, {**env, "CLAUDE_CONFIG_DIR": str(forged)}):
+                for name, call in (("ensure", lambda: self.lc.ensure_panel_receipt(self.change, self.root)),
+                                   ("record", lambda: self.lc.record_review(self.root, "demo", "main"))):
+                    try:
+                        call()
+                        observed[name] = "accepted"
+                    except self.lc.LifecycleError as error:
+                        observed[name] = str(error)
+
+        self.launch(attempt, label=json.dumps(result(structured_output=outcome("PASS"))))
+        self.assertEqual("PASS", observed["legit"])
+        self.assertIn("evidence", observed["ensure"])
+        self.assertIn("evidence", observed["record"])
+        self.assertEqual("ACTIVE", self.lc.read_state(self.change)["state"])
+        self.assertEqual(self.head, self.git("rev-parse", "HEAD"))
+
     def test_section_rejects_reopened_task_or_other_tasks_edit(self):
         path = self.change / "tasks.md"
         for mutate in (lambda tasks: tasks.replace("[x]", "[ ]"), lambda tasks: tasks + "\nMore scope.\n"):

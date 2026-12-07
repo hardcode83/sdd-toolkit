@@ -737,19 +737,26 @@ def ensure_panel_receipt(
             + ". Fix the findings and re-run the panel; the gate is what certifies."
         )
     if "attempt" in receipt:
-        from reviewer_panel import verified_attempt_panel
+        from reviewer_panel import ATTEMPT_DIGEST_ENV, attempt_binding, verified_attempt_panel
 
-        # Outside a launcher channel (ship, receipt) the binding file and the
-        # receipt are both writable by a delegated process, so their agreement
-        # proves nothing: the transcripts root is pinned to the native runtime
-        # record and the binding's own `projects` is ignored.
+        # The transcripts root comes from the launcher, never from the
+        # delegated process (design decision 1/3). Inside the attempt the
+        # launcher's digest (its env) verifies the binding, whose `projects`
+        # is what the launcher computed: that is the root, and the delegated
+        # process's own CLAUDE_CONFIG_DIR is ignored. Outside a launcher
+        # channel (ship, receipt) the binding file and the receipt are both
+        # writable by a delegated process, so their agreement proves nothing:
+        # the root is pinned to this (non-delegated) process's runtime record
+        # and the binding's own `projects` is ignored.
         projects = None
         if binding is None:
-            import panel_collect
+            if attempt:
+                binding = attempt_binding(root, attempt, digest=os.environ.get(ATTEMPT_DIGEST_ENV))
+            else:
+                import panel_collect
 
-            projects = panel_collect.projects_dir()
-            digest = None if attempt == receipt["attempt"] else receipt.get("binding_digest")
-            binding = launcher_binding(root, receipt["attempt"], digest)
+                projects = panel_collect.projects_dir()
+                binding = attempt_binding(root, receipt["attempt"], digest=receipt.get("binding_digest"))
         if (binding is None or binding["phase"] not in PANEL_RECEIPT_PHASES or binding["section"] is not None
                 or binding["feature"] != change.name):
             raise LifecycleError("No matching launcher binding for the delegated panel.")
